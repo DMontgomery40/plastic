@@ -23,7 +23,7 @@ const HOP_BY_HOP = new Set([
   'host',
 ]);
 
-const UPSTREAM_TIMEOUT_MS = 45_000;
+const UPSTREAM_TIMEOUT_MS = 90_000;
 const RETRYABLE_STATUSES = new Set([502, 503, 504]);
 
 function forwardHeaders(src: Headers): Headers {

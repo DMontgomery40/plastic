@@ -15,7 +15,7 @@
     "run_worker_first": ["/api/*"]
   },
   "vars": {
-    // Day-0 default: repaired HF Space (CPU PlasticCore); swap to Cloud Run L4 GPU URL with zero frontend rebuild.
-    "API_ORIGIN": "https://dmontgomery40-plastic.hf.space"
+    // Cloud Run backend in plastic-ttt-v2 (us-central1, scale-to-zero; swap in-place to L4 GPU with zero Worker reconfig).
+    "API_ORIGIN": "https://plastic-api-t7nccedlmq-uc.a.run.app"
   }
 }

@@ -546,11 +546,28 @@ def init_demo_store(source: Path, root: Path, spec):
     return store
 
 
+def _cpu_threads() -> int:
+    """Choose PyTorch CPU thread count without oversubscribing cgroup-limited containers (e.g. HF cpu-basic 2 vCPU)."""
+    env = os.environ.get('PUBLIC_THREADS', '').strip()
+    if env.isdigit() and int(env) > 0:
+        return int(env)
+    # Linux cgroup v2 quota (e.g. "200000 100000" -> 2 vCPUs) prevents 8-thread OpenMP thrashing on 2-vCPU hosts
+    try:
+        raw = Path('/sys/fs/cgroup/cpu.max').read_text(encoding='utf-8').strip().split()
+        if len(raw) == 2 and raw[0] != 'max':
+            quota, period = int(raw[0]), int(raw[1])
+            if quota > 0 and period > 0:
+                return max(1, min(4, quota // period))
+    except OSError:
+        pass
+    return max(1, min(2, os.cpu_count() or 2))
+
+
 def main():
     import torch
     import uvicorn
     from deploy.huggingface.pretrained import prepare_pretrained_sessions
-    torch.set_num_threads(max(1, min(8, os.cpu_count() or 2)))
+    torch.set_num_threads(_cpu_threads())
     device = pick_device()
     spec = active_spec()
     print(f'[demo] model {spec.model_id} ({spec.kind}), device {device}, torch {torch.__version__}, threads {torch.get_num_threads()}', flush=True)
