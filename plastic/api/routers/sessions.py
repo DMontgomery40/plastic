@@ -8,7 +8,7 @@ from typing import Any, Iterator
 from fastapi import APIRouter, Query, Request
 
 from plastic.api.registry import SignatureMismatch
-from plastic.api.schemas import ChatRequest, CreateSessionRequest, ForkRequest
+from plastic.api.schemas import ChatRequest, CounterfactualRequest, CreateSessionRequest, ForkRequest
 from plastic.api.service import (
     bad_request,
     calibration_payload,
@@ -99,10 +99,11 @@ def get_transactions(
     request: Request,
     limit: int = Query(default=100, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
+    tail: int | None = Query(default=None, ge=1, le=5000),
 ) -> dict[str, Any]:
     store = request.app.state.store
     require_session_meta(store, session_id)
-    return sanitize(transactions_page(store, session_id, limit=limit, offset=offset))
+    return sanitize(transactions_page(store, session_id, limit=limit, offset=offset, tail=tail))
 
 
 @router.get("/sessions/{session_id}/state")
@@ -126,6 +127,25 @@ def chat(session_id: str, body: ChatRequest, request: Request) -> dict[str, Any]
             seed=body.seed,
         )
     return sanitize(result.to_dict())
+
+
+@router.post("/sessions/{session_id}/counterfactual")
+def counterfactual(session_id: str, body: CounterfactualRequest, request: Request) -> dict[str, Any]:
+    store = request.app.state.store
+    meta = require_session_meta(store, session_id)
+    if meta.get("domain") != "text":
+        raise bad_request(f"session {session_id} is a {meta.get('domain')} session; counterfactual requires a text session")
+    with _open(request, session_id) as session:
+        result = session.counterfactual(
+            body.prompt,
+            turn_tx_start=body.turn_tx_start,
+            arms=body.arms,
+            max_new_tokens=body.max_new_tokens,
+            temperature=body.temperature,
+            top_k=body.top_k,
+            seed=body.seed,
+        )
+    return sanitize(result)
 
 
 @router.post("/sessions/{session_id}/fork")

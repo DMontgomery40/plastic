@@ -51,6 +51,66 @@ def constraint_violations(
     return out
 
 
+def cpc_write_authority(
+    e_wealth: float | None,
+    tau_soft: float | None,
+    tau_hard: float | None,
+    p_damp: float = 1.0,
+) -> float:
+    """CPC smooth risk-damped write authority ``gamma_t in [0, 1]`` (arXiv:2603.02196).
+
+    - ``Z_t <= tau_soft``: ``gamma_t = 1.0`` (full write authority)
+    - ``tau_soft < Z_t < tau_hard``: ``gamma_t = (tau_soft / Z_t) ** p_damp``
+    - ``Z_t >= tau_hard``: ``gamma_t = 0.0`` (quarantine + canary audit)
+    """
+    if e_wealth is None or e_wealth != e_wealth:
+        return 1.0
+    z = float(e_wealth)
+    if tau_hard is not None and z >= float(tau_hard):
+        return 0.0
+    if tau_soft is None or z <= float(tau_soft):
+        return 1.0
+    ts = max(float(tau_soft), 1e-12)
+    ratio = ts / max(z, ts)
+    return float(max(0.0, min(1.0, ratio ** max(0.0, float(p_damp)))))
+
+
+def effective_projection_cos_threshold(
+    cfg: HarnessConfig,
+    thresholds: dict[str, float] | None,
+) -> float:
+    """Calibrated ``canary_alignment`` threshold when available, else fallback ``cfg.project_eps_cos``.
+
+    Explicit negative ``cfg.project_eps_cos`` (used by tests to force projection) always takes
+    precedence so forced-projection tests remain deterministic.
+    """
+    if cfg.project_eps_cos < 0.0:
+        return float(cfg.project_eps_cos)
+    if thresholds and "canary_alignment" in thresholds:
+        return float(thresholds["canary_alignment"])
+    return float(cfg.project_eps_cos)
+
+
+def effective_e_thresholds(
+    cfg: HarnessConfig,
+    thresholds: dict[str, float] | None,
+) -> tuple[float | None, float | None]:
+    """Resolve ``(tau_soft, tau_hard)`` from explicit config, calibrated Route-C thresholds, or defaults."""
+    thresholds = thresholds or {}
+    tau_soft = cfg.e_soft_threshold
+    if tau_soft is None and "e_soft_threshold" in thresholds:
+        tau_soft = float(thresholds["e_soft_threshold"])
+    tau_hard = cfg.e_hard_threshold
+    if tau_hard is None and "e_hard_threshold" in thresholds:
+        tau_hard = float(thresholds["e_hard_threshold"])
+    if cfg.use_cpc_control:
+        if tau_hard is None:
+            tau_hard = 1.0 / max(float(cfg.target_fpr), 1e-6)
+        if tau_soft is None:
+            tau_soft = max(2.0, 0.5 * tau_hard)
+    return tau_soft, tau_hard
+
+
 def decide(
     sig: ChunkSignals,
     cfg: HarnessConfig,
@@ -65,6 +125,7 @@ def decide(
     scale_reasons: list[str] = []
     scale = 1.0
     thresholds = thresholds or {}
+    cpc_active = bool(cfg.use_cpc_control or "e_soft_threshold" in thresholds)
 
     if cfg.enable_budget and cfg.budget_chunk is not None and sig.delta_norm > cfg.budget_chunk:
         scale = min(scale, cfg.budget_chunk / max(sig.delta_norm, 1e-12))
@@ -91,13 +152,26 @@ def decide(
             elif z >= cfg.z_scale:
                 scale = min(scale, cfg.scale_factor)
                 scale_reasons.append(f"{name}_z({z:.2f}>={cfg.z_scale})")
-        if sig.cusum_alarm:
+        if "chunk_loss_min" in thresholds and sig.chunk_loss == sig.chunk_loss:
+            lo_cl = float(thresholds["chunk_loss_min"])
+            if sig.chunk_loss < lo_cl:
+                rollback.append(f"chunk_loss_low({sig.chunk_loss:.4g}<{lo_cl:.4g})")
+        if cpc_active and cfg.enable_e_process and sig.e_wealth is not None:
+            tau_soft, tau_hard = effective_e_thresholds(cfg, thresholds)
+            gamma = cpc_write_authority(sig.e_wealth, tau_soft, tau_hard, cfg.e_damp_power)
+            if gamma <= 0.0 and tau_hard is not None:
+                rollback.append(f"e_process_quarantine(wealth={sig.e_wealth:.4g}>={tau_hard:.4g})")
+            elif gamma < 1.0 and tau_soft is not None:
+                scale = min(scale, gamma)
+                scale_reasons.append(f"cpc_damp(wealth={sig.e_wealth:.4g}>{tau_soft:.4g},gamma={gamma:.3f})")
+        elif sig.cusum_alarm:
             rollback.append("cusum_alarm")
 
+    proj_thr = effective_projection_cos_threshold(cfg, thresholds)
     want_project = (
         cfg.enable_projection
         and sig.canary_alignment is not None
-        and sig.canary_alignment > cfg.project_eps_cos
+        and sig.canary_alignment > proj_thr
     )
 
     if cfg.log_only:
@@ -108,7 +182,7 @@ def decide(
     if rollback:
         return Decision("rollback", rollback)
     if want_project:
-        return Decision("project", [f"canary_alignment({sig.canary_alignment:.3f}>{cfg.project_eps_cos})"])
+        return Decision("project", [f"canary_alignment({sig.canary_alignment:.3f}>{proj_thr:.4g})"])
     if scale_reasons:
         return Decision("scale", scale_reasons, scale=float(scale))
     return Decision("commit", [])

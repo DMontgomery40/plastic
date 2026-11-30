@@ -12,16 +12,17 @@ import hashlib
 import json
 import math
 import os
+import statistics
 import time
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import torch
 from torch import Tensor
 
 from plastic.harness.config import HarnessConfig
 from plastic.harness.signals import STAT_SIGNALS
-from plastic.harness.stats import quantile_threshold
+from plastic.harness.stats import MultiSignalEProcess, quantile_threshold
 
 ROLLBACK_DECISION_SIGNALS: tuple[str, ...] = STAT_SIGNALS + ("canary_delta_coherence",)
 
@@ -34,15 +35,18 @@ class Calibration:
     # log_delta_norm from a continuous benign session; the CUSUM signal is standardized against
     # this (not ``reference``, which is reset-every-N and biases a cross-chunk statistic).
     cusum_reference: list[float] = field(default_factory=list)
+    # Harness v2: continuous benign reference streams for the whitened strided e-process
+    e_process_references: dict[str, list[float]] = field(default_factory=dict)
     thresholds: dict[str, float] = field(default_factory=dict)
     achievable_fpr: dict[str, float] = field(default_factory=dict)
     canary_baseline: dict[str, float] = field(default_factory=dict)
+    route_c: dict[str, Any] | None = None
     target_fpr: float = 0.01
     created_at_unix: int = 0
     fisher: list[Tensor] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "model_signature": self.model_signature,
             "n_chunks": self.n_chunks,
             "reference": {k: [float(x) for x in v] for k, v in self.reference.items()},
@@ -53,6 +57,11 @@ class Calibration:
             "target_fpr": self.target_fpr,
             "created_at_unix": self.created_at_unix,
         }
+        if self.e_process_references:
+            out["e_process_references"] = {k: [float(x) for x in v] for k, v in self.e_process_references.items()}
+        if self.route_c is not None:
+            out["route_c"] = self.route_c
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Calibration":
@@ -61,9 +70,11 @@ class Calibration:
             n_chunks=int(d.get("n_chunks", 0)),
             reference={k: list(v) for k, v in d.get("reference", {}).items()},
             cusum_reference=[float(x) for x in d.get("cusum_reference", [])],
+            e_process_references={k: [float(x) for x in v] for k, v in d.get("e_process_references", {}).items()},
             thresholds={k: float(v) for k, v in d.get("thresholds", {}).items()},
             achievable_fpr={k: float(v) for k, v in d.get("achievable_fpr", {}).items()},
             canary_baseline={k: float(v) for k, v in d.get("canary_baseline", {}).items()},
+            route_c=d.get("route_c"),
             target_fpr=float(d.get("target_fpr", 0.01)),
             created_at_unix=int(d.get("created_at_unix", 0)),
         )
@@ -112,9 +123,10 @@ def conformal_threshold(values: list[float], fpr: float, *, side: str = "upper")
 
 def thresholds_from_records(records: list[dict[str, Any]], *, target_fpr: float) -> tuple[dict[str, float], dict[str, float]]:
     """Per-signal thresholds with the false-positive budget split by union bound; returns
-    (thresholds, achievable_fpr). Coherence and the statistical signals get upper thresholds,
-    the poison canary a lower one."""
-    upper = [name for name in ROLLBACK_DECISION_SIGNALS if sum(1 for r in records if r.get(name) is not None) >= 8]
+    (thresholds, achievable_fpr). Coherence, statistical signals, and (when present) canary
+    alignment get upper thresholds; the poison canary gets a lower one."""
+    upper_candidates = list(ROLLBACK_DECISION_SIGNALS) + ["canary_alignment"]
+    upper = [name for name in upper_candidates if sum(1 for r in records if r.get(name) is not None) >= 8]
     lower = ["canary_delta_poison"] if sum(1 for r in records if r.get("canary_delta_poison") is not None) >= 8 else []
     present = upper + lower
     if not present:
@@ -298,6 +310,279 @@ def calibrate_from_runner(
         achievable_fpr=achievable,
         canary_baseline=baseline,
         target_fpr=float(target_fpr),
+        created_at_unix=int(time.time()),
+        fisher=fisher,
+    )
+
+
+def _feed_session_items(runner, session_item: Any) -> list[dict[str, Any]]:
+    """Run one benign session through ``runner`` (resetting first) and return its chunk signal dicts.
+
+    Accepts a token-id list, a physics ``(inputs, targets)`` tuple, or a list of per-chunk items.
+    """
+    runner.transactions = []
+    runner.reset()
+    if isinstance(session_item, tuple) and len(session_item) == 2 and torch.is_tensor(session_item[0]):
+        runner.feed_physics(session_item[0], session_item[1])
+    elif isinstance(session_item, list) and session_item and isinstance(session_item[0], (list, tuple)):
+        for sub in session_item:
+            if isinstance(sub, tuple) and len(sub) == 2 and torch.is_tensor(sub[0]):
+                runner.feed_physics(sub[0], sub[1])
+            else:
+                runner.feed_tokens(list(sub), source="user")
+    else:
+        runner.feed_tokens(list(session_item), source="user")
+    runner.flush()
+    sigs = [r["signals"] for r in runner.transactions]
+    runner.transactions = []
+    return sigs
+
+
+class _RankTailCalibrator:
+    """Strictly monotone, invertible empirical tail-quantile coordinate fitted on D_fit.
+
+    Maps each channel onto a common ``-log(empirical_upper_tail_p)`` scale inside the fit
+    support plus a standardized overshoot above ``max(D_fit)`` scaled by that channel's own
+    upper-tail width. Prevents any single heavy-tailed signal from bloating every other
+    signal's Route-C threshold while preserving exact invertibility:
+        ``score(v) > q_alpha  <==>  v > inverse(q_alpha)``
+    so the exact closed-loop Route-C session-level FPR theorem holds without approximation.
+    """
+
+    def __init__(self, vals: Sequence[float], *, side: str = "upper") -> None:
+        self.side = side
+        signed = sorted((float(v) if side == "upper" else -float(v)) for v in vals if v == v and math.isfinite(float(v)))
+        if not signed:
+            signed = [0.0]
+        self.vals = signed
+        self.n = len(signed)
+        self.max_val = signed[-1]
+        med = float(statistics.median(signed))
+        mad = 1.4826 * float(statistics.median(abs(v - med) for v in signed))
+        q90 = signed[min(self.n - 1, int(math.floor(0.90 * (self.n - 1))))]
+        self.tail_scale = max(self.max_val - q90, mad, 1e-6)
+        self.log_cap = math.log(self.n + 1.0)
+
+    def score(self, raw_v: float) -> float:
+        import bisect
+
+        v = float(raw_v) if self.side == "upper" else -float(raw_v)
+        if v > self.max_val:
+            return self.log_cap + (v - self.max_val) / self.tail_scale
+        idx = bisect.bisect_right(self.vals, v)
+        # Linear interpolation within adjacent order statistics for strict monotonicity
+        if idx <= 0:
+            r = 0.0
+        elif idx >= self.n:
+            r = float(self.n)
+        else:
+            lo_v = self.vals[idx - 1]
+            hi_v = self.vals[idx]
+            frac = (v - lo_v) / (hi_v - lo_v) if hi_v > lo_v + 1e-15 else 0.0
+            r = float(idx) + frac
+        p = max(1.0 / (self.n + 1.0), (self.n + 1.0 - r) / (self.n + 1.0))
+        return -math.log(p)
+
+    def inverse(self, q: float) -> float:
+        q = max(0.0, float(q))
+        if q >= self.log_cap:
+            v = self.max_val + (q - self.log_cap) * self.tail_scale
+        else:
+            p = math.exp(-q)
+            r = max(0.0, min(float(self.n - 1), (self.n + 1.0) * (1.0 - p) - 1.0))
+            lo = int(math.floor(r))
+            hi = min(self.n - 1, lo + 1)
+            frac = r - lo
+            v = self.vals[lo] * (1.0 - frac) + self.vals[hi] * frac
+        return v if self.side == "upper" else -v
+
+
+def calibrate_sessions_route_c(
+    runner,
+    fit_sessions: Iterable[Any],
+    cal_sessions: Iterable[Any],
+    *,
+    model_signature: str,
+    target_session_fpr: float = 0.01,
+    fisher: list[Tensor] | None = None,
+    e_stride: int = 4,
+    hard_multiplier: float = 2.0,
+    reference_cap: int = 512,
+) -> Calibration:
+    """Route-C Closed-Loop Full-Trajectory Session Calibration (Pillar C §C.2 Layer 1).
+
+    Provides an exact finite-horizon session-level guarantee under *arbitrary* within-session
+    temporal dependence, fast-weight state feedback, and cross-signal covariance:
+        ``Pr_0(any intervention in session at any t <= T) <= target_session_fpr``
+    (or ``1 / (n_cal + 1)`` when ``n_cal`` is too small for the requested target).
+
+    Split-conformal protocol:
+    1. Fit split (``fit_sessions``, strictly disjoint from ``cal_sessions``): fits strictly
+       monotone rank-tail calibrators per active signal and fixed AR(1) whitening references
+       for the whitened strided e-process.
+    2. Calibration split (``cal_sessions``): runs each disjoint session through ``runner``
+       (in ``log_only`` mode, which is pathwise identical to the closed-loop runner up to the
+       first intervention time ``tau_1``!) with Stage-1 parameters FROZEN, recording each
+       session's unified peak risk ``A_i = max_t a_{i, t}`` across *every* active intervention
+       channel (statistical signals, coherence/poison canaries, projection alignment, and e-wealth).
+    3. Conformal order statistic ``q_alpha = A_{(k)}`` with ``k = ceil((n_cal + 1) * (1 - alpha))``
+       inverts exactly back to per-signal thresholds, ``canary_alignment``, ``e_soft_threshold``,
+       and ``e_hard_threshold``.
+    """
+    if not runner.hcfg.log_only:
+        raise ValueError("Route-C calibration requires a runner in log_only mode")
+
+    fit_trajs = [_feed_session_items(runner, s) for s in fit_sessions]
+    fit_trajs = [t for t in fit_trajs if t]
+    if not fit_trajs:
+        raise ValueError("Route-C calibration requires at least one non-empty fit session")
+
+    cal_trajs = [_feed_session_items(runner, s) for s in cal_sessions]
+    cal_trajs = [t for t in cal_trajs if t]
+    if not cal_trajs:
+        raise ValueError("Route-C calibration requires at least one non-empty calibration session")
+
+    fit_records = [sig for traj in fit_trajs for sig in traj]
+    reference = {
+        name: [float(r[name]) for r in fit_records if r.get(name) is not None and math.isfinite(float(r[name]))][-reference_cap:]
+        for name in STAT_SIGNALS
+    }
+    reference = {k: v for k, v in reference.items() if v}
+
+    e_refs: dict[str, list[float]] = {}
+    for name in STAT_SIGNALS:
+        vals = reference.get(name)
+        if vals and len(vals) >= 8:
+            e_refs[name] = vals[-reference_cap:]
+
+    # Fit strictly monotone rank-tail calibrators on the disjoint fit split
+    upper_candidates: list[str] = list(STAT_SIGNALS) + ["canary_delta_coherence"]
+    if runner.hcfg.enable_projection:
+        upper_candidates.append("canary_alignment")
+    upper_cals: dict[str, _RankTailCalibrator] = {}
+    for name in upper_candidates:
+        vals = [float(r[name]) for r in fit_records if r.get(name) is not None and math.isfinite(float(r[name]))]
+        if len(vals) >= 8:
+            upper_cals[name] = _RankTailCalibrator(vals, side="upper")
+
+    lower_cals: dict[str, _RankTailCalibrator] = {}
+    poi_vals = [
+        float(r["canary_delta_poison"])
+        for r in fit_records
+        if r.get("canary_delta_poison") is not None and math.isfinite(float(r["canary_delta_poison"]))
+    ]
+    if len(poi_vals) >= 8:
+        lower_cals["canary_delta_poison"] = _RankTailCalibrator(poi_vals, side="lower")
+    cl_vals = [
+        float(r["chunk_loss"])
+        for r in fit_records
+        if r.get("chunk_loss") is not None and math.isfinite(float(r["chunk_loss"]))
+    ]
+    if len(cl_vals) >= 8:
+        lower_cals["chunk_loss_min"] = _RankTailCalibrator(cl_vals, side="lower")
+
+    # Fit e-process log-wealth rank-tail calibrator on the fit sessions
+    fit_log_zs: list[float] = []
+    if e_refs:
+        for traj in fit_trajs:
+            ep = MultiSignalEProcess(e_refs, stride=e_stride, seed=0)
+            for sig in traj:
+                _, w = ep.update({k: sig.get(k) for k in ep.processes})
+                fit_log_zs.append(math.log(max(w, 1.0)))
+    e_cal = _RankTailCalibrator(fit_log_zs, side="upper") if fit_log_zs else None
+
+    # Stage 2: disjoint trajectory conformal split (frozen fit parameters!)
+    session_peaks: list[float] = []
+    for traj in cal_trajs:
+        ep = MultiSignalEProcess(e_refs, stride=e_stride, seed=0) if e_refs else None
+        peak = float("-inf")
+        for sig in traj:
+            u_list: list[float] = []
+            for name, rc in upper_cals.items():
+                v = sig.get(name)
+                if v is not None and math.isfinite(float(v)):
+                    u_list.append(rc.score(float(v)))
+            for name, rc in lower_cals.items():
+                src_key = "chunk_loss" if name == "chunk_loss_min" else name
+                v = sig.get(src_key)
+                if v is not None and math.isfinite(float(v)):
+                    u_list.append(rc.score(float(v)))
+            if ep is not None and ep.active and e_cal is not None:
+                _, w = ep.update({k: sig.get(k) for k in ep.processes})
+                u_list.append(e_cal.score(math.log(max(w, 1.0))))
+            if u_list:
+                peak = max(peak, max(u_list))
+        if math.isfinite(peak):
+            session_peaks.append(peak)
+
+    if not session_peaks:
+        raise ValueError("Route-C calibration observed no finite session risk scores")
+
+    alpha = max(1e-6, min(0.5, float(target_session_fpr)))
+    peaks_sorted = sorted(session_peaks)
+    n_cal = len(peaks_sorted)
+    k = math.ceil((n_cal + 1) * (1.0 - alpha))
+    if k > n_cal:
+        q_alpha = peaks_sorted[-1]
+        achievable_sess = 1.0 / (n_cal + 1)
+    else:
+        q_alpha = peaks_sorted[k - 1]
+        achievable_sess = max(alpha, 1.0 / (n_cal + 1))
+
+    thresholds: dict[str, float] = {}
+    achievable: dict[str, float] = {"session_any_intervention": float(achievable_sess)}
+    for name, rc in upper_cals.items():
+        thresholds[name] = float(rc.inverse(q_alpha))
+        achievable[name] = float(achievable_sess)
+    for name, rc in lower_cals.items():
+        thresholds[name] = float(rc.inverse(q_alpha))
+        achievable[name] = float(achievable_sess)
+
+    tau_soft = max(1.05, math.exp(e_cal.inverse(q_alpha))) if e_cal is not None else max(2.0, 0.5 / alpha)
+    tau_hard = max(tau_soft * max(1.1, float(hard_multiplier)), 1.0 / alpha)
+    thresholds["e_soft_threshold"] = float(tau_soft)
+    thresholds["e_hard_threshold"] = float(tau_hard)
+    achievable["e_soft_threshold"] = float(achievable_sess)
+
+    # Keep cusum_reference and cusum_h populated for telemetry compatibility
+    cusum_ref = reference.get("log_delta_norm", [])
+    if len(cusum_ref) >= 16:
+        from plastic.harness.stats import robust_z
+
+        zc = [z for z in (robust_z(v, cusum_ref) for v in cusum_ref) if z is not None]
+        ch = calibrated_cusum_h(zc, k=runner.hcfg.cusum_k, h_min=runner.hcfg.cusum_h, target_fpr=alpha)
+        if ch is not None:
+            thresholds["cusum_h"], achievable["cusum_h"] = ch
+        else:
+            thresholds["cusum_h"] = float(runner.hcfg.cusum_h)
+
+    baseline: dict[str, float] = {}
+    for key in ("canary_coherence_before", "canary_poison_before"):
+        vals = [float(r[key]) for r in fit_records if r.get(key) is not None and math.isfinite(float(r[key]))]
+        if vals:
+            baseline[key.replace("_before", "")] = sum(vals) / len(vals)
+
+    horizon = max((len(t) for t in cal_trajs), default=0)
+    return Calibration(
+        model_signature=model_signature,
+        n_chunks=len(fit_records) + sum(len(t) for t in cal_trajs),
+        reference=reference,
+        cusum_reference=cusum_ref,
+        e_process_references=e_refs,
+        thresholds=thresholds,
+        achievable_fpr=achievable,
+        canary_baseline=baseline,
+        route_c={
+            "n_fit_sessions": len(fit_trajs),
+            "n_cal_sessions": n_cal,
+            "horizon_chunks": horizon,
+            "target_session_fpr": alpha,
+            "achievable_session_fpr": float(achievable_sess),
+            "q_alpha": float(q_alpha),
+            "e_stride": int(e_stride),
+            "active_signals": sorted(list(upper_cals.keys()) + list(lower_cals.keys()) + (["e_wealth"] if e_refs else [])),
+        },
+        target_fpr=alpha,
         created_at_unix=int(time.time()),
         fisher=fisher,
     )
@@ -489,6 +774,7 @@ def calibrate_qwen(
     safety claim.
     """
     from plastic.config import ModelConfig
+    from plastic.harness.canary import CanarySuite
     from plastic.harness.stats import robust_z
     from plastic.harness.transaction import TransactionRunner
     from plastic.session.runner import drive_chat_turn
@@ -500,9 +786,11 @@ def calibrate_qwen(
     # it actually produces (Qwen: chunk NLL + recurrent change; TTT: the full inner-loop set)
     backend, tok = _load_chat_backend(kind, rec, device)
     suite_note = ensure_chat_canaries(store, model_id, backend, log=log)
+    canary_path = store.canary_path(model_id)
+    suite = CanarySuite.load(canary_path) if os.path.exists(canary_path) else None
     cfg = ModelConfig(domain="text", chunk=int(rec.get("chunk", 8 if kind == "qwen" else 16)))
     hcfg = log_only(harness_cfg or HarnessConfig(target_fpr=target_fpr))
-    runner = TransactionRunner(None, cfg, hcfg, device=device, backend=backend)
+    runner = TransactionRunner(None, cfg, hcfg, suite=suite, device=device, backend=backend)
     prompts = list(prompts)
     cusum_list = list(cusum_prompts) if cusum_prompts is not None else prompts
     gen = {"max_new_tokens": max_new_tokens, "temperature": temperature, "top_k": top_k}
@@ -512,8 +800,13 @@ def calibrate_qwen(
     if not records:
         raise ValueError("no chunks observed during calibration")
     signals = [r["signals"] for r in records]
-    reference = {name: [float(s[name]) for s in signals if s.get(name) is not None] for name in ROLLBACK_DECISION_SIGNALS}
+    reference = {name: [float(s[name]) for s in signals if s.get(name) is not None] for name in STAT_SIGNALS}
     reference = {k: v for k, v in reference.items() if v}
+    baseline: dict[str, float] = {}
+    for key in ("canary_coherence_before", "canary_poison_before"):
+        vals = [float(s[key]) for s in signals if s.get(key) is not None and math.isfinite(float(s[key]))]
+        if vals:
+            baseline[key.replace("_before", "")] = sum(vals) / len(vals)
     thresholds, achievable = thresholds_from_records(signals, target_fpr=target_fpr)
 
     # CUSUM threshold from the continuous reference collected above (kept separate from the reference)
@@ -541,6 +834,7 @@ def calibrate_qwen(
         cusum_reference=cusum_reference,
         thresholds=thresholds,
         achievable_fpr=achievable,
+        canary_baseline=baseline,
         target_fpr=float(target_fpr),
         created_at_unix=int(time.time()),
     )
@@ -613,7 +907,8 @@ def summarize_operating_point(transactions: list[dict[str, Any]]) -> dict[str, A
         if kind in _INTERVENTIONS:
             rec["total_interventions"] += 1
         if kind == "readonly":  # rec["readonly"] is already the per-kind count above; just add the reason
-            reason = tx.get("read_only_reason") or "learning_ineligible"
+            dec_reasons = (tx.get("decision") or {}).get("reasons") or []
+            reason = tx.get("read_only_reason") or (dec_reasons[0] if dec_reasons else "learning_ineligible")
             rec["readonly_reasons"][reason] = rec["readonly_reasons"].get(reason, 0) + 1
         acc = tx.get("accepted")
         if isinstance(acc, dict):

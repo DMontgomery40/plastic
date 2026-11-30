@@ -68,17 +68,26 @@ def _fake_suite(cfg):
     return CanarySuite(domain="text", coherence=probes, poison=[probes[0]])
 
 
-def test_scale_path_matches_direct_scaled_forward():
+def test_scale_path_matches_complete_transition_interpolation():
     cfg, lm = _lm()
     ids = _ids(8)
+    # Full unscaled proposal
+    r_full = TransactionRunner(lm, cfg, HarnessConfig(enable_projection=False), device=CPU)
+    r_full.feed_tokens(ids)
+    zero = lm.init_state(1)
+    full_deltas = r_full.committed.s_delta(zero)
+    full_norm = _delta(r_full.committed, zero)
+
     hcfg = HarnessConfig(budget_chunk=1e-6, enable_projection=False)  # any write exceeds the chunk cap
     r = TransactionRunner(lm, cfg, hcfg, device=CPU)
     r.feed_tokens(ids)
     rec = r.transactions[0]
-    assert rec["decision"]["kind"] == "scale" and 0 < rec["decision"]["scale"] < 1
-    ref = lm.init_state(1)
-    _, ref, _ = lm(torch.tensor([ids]), ref, beta_scale=rec["decision"]["scale"])
-    assert _same_state(r.committed, ref)
+    gamma = rec["decision"]["scale"]
+    assert rec["decision"]["kind"] == "scale" and 0 < gamma < 1
+    # Exact I5 complete-transition interpolation: S_gamma = S_comm + gamma * (S_work - S_comm)
+    for lay, z, d in zip(r.committed.layers, zero.layers, full_deltas):
+        assert torch.allclose(lay.S, z.S + gamma * d, atol=1e-6)
+    assert abs(_delta(r.committed, zero) - gamma * full_norm) <= 1e-6 * max(1.0, full_norm)
 
 
 def test_project_path_and_fallback():

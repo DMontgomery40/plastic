@@ -1,0 +1,21 @@
+{
+  // Cloudflare Workers Static Assets + Custom Domain (matches counterpart.dtmont.com pattern).
+  // Deploy manually after @verifier sign-off:
+  //   npm --prefix dashboard run build && npx wrangler deploy -c deploy/cloudflare/wrangler.jsonc
+  "name": "plastic-workbench",
+  "main": "worker.ts",
+  "compatibility_date": "2026-10-01",
+  "routes": [
+    { "pattern": "plastic.dtmont.com", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "../../dashboard/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": {
+    // Day-0 default: repaired HF Space (CPU PlasticCore); swap to Cloud Run L4 GPU URL with zero frontend rebuild.
+    "API_ORIGIN": "https://dmontgomery40-plastic.hf.space"
+  }
+}

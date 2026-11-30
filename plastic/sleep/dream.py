@@ -60,6 +60,11 @@ class Dream:
     fastweight_logprob: float | None = None  # lp(reply | teacher state, prompt WITHOUT the turn): what the fast weights alone carry
     token_gain: list[float] = field(default_factory=list)  # per reply token: lp(teacher + turn) - lp(reset): turn and fast weights together
     token_fw_gain: list[float] = field(default_factory=list)  # per reply token: lp(teacher, no turn) - lp(reset): the fast weights alone
+    # Sleep v2 cue-indexed metadata (defaults preserve v1 compatibility)
+    view: str = "legacy_generic"
+    fact_id: str = ""
+    epistemic_class: str = ""
+    weight: float = 1.0
 
     @property
     def gain(self) -> float:
@@ -80,7 +85,8 @@ class Dream:
                 "fastweight_gain": (self.fastweight_logprob - self.student_logprob) if self.fastweight_logprob is not None else None,
                 "token_gain": [round(g, 3) for g in self.token_gain], "token_fw_gain": [round(g, 3) for g in self.token_fw_gain],
                 "token_turn_gain": [round(a - b, 3) for a, b in zip(self.token_gain, self.token_fw_gain)],
-                "fw_gain_concentration_top3": self.gain_concentration(3), "session_id": self.session_id}
+                "fw_gain_concentration_top3": self.gain_concentration(3), "session_id": self.session_id,
+                "view": self.view, "fact_id": self.fact_id, "epistemic_class": self.epistemic_class}
 
 
 @dataclass
@@ -236,4 +242,101 @@ def generate_dreams(backend, teacher_state, *, session_id: str, turns: list[str]
                           token_fw_gain=[a - b for a, b in zip(fw_tok, s_tok)])
                 dreams.append(d)
                 log(f"[dream] {session_id} t{ti}p{pi}k{k} gain {t_lp - s_lp:+.3f} fw {fw_lp - s_lp:+.3f}: {text[:90]!r}")
+    return dreams
+
+
+def generate_cue_indexed_dreams(
+    backend,
+    clusters: list[Any],
+    *,
+    teacher_states: dict[str, Any] | None = None,
+    use_model_generation: bool = False,
+    score_logprobs: bool = True,
+    max_new_tokens: int = 48,
+    temperature: float = 0.3,
+    top_k: int = 20,
+    seed: int = 0,
+    log: Callable[[str], None] = lambda s: None,
+) -> list[Dream]:
+    """Sleep v2 cue-indexed multi-view study dream generator.
+
+    Eliminates v1's 1-to-24 generic prompt collision by pairing each admitted ``StudyItem`` with:
+    - a clean fact-conditioned teacher prompt (``item.teacher_prompt``), evaluated on either a
+      clean reset state (isolated context teacher) or that exact item's source session state;
+    - a cue-only student prompt (``item.student_prompt``) WITHOUT the raw fact in context!
+
+    When ``use_model_generation=False`` (default), uses the cluster's verified ``target_answer``
+    directly so weak base checkpoints cannot hallucinate or drift off-fact while still scoring
+    exact teacher vs student log-prob lift per token.
+    """
+    tok = backend.tokenizer
+    eos = int(tok.eos_token_id)
+    gen = torch.Generator().manual_seed(seed)
+    dreams: list[Dream] = []
+    for cluster in clusters:
+        for item in cluster.items:
+            t_state = (
+                backend.clone(teacher_states[item.session_id])
+                if (teacher_states is not None and item.session_id in teacher_states)
+                else backend.init_state()
+            )
+            teacher_first_turn = not (teacher_states is not None and item.session_id in teacher_states)
+            teacher_prompt_ids = backend.encode_chat(item.teacher_prompt, first_turn=teacher_first_turn)
+            student_prefix_ids = backend.encode_chat(item.student_prompt, first_turn=True)
+            if use_model_generation:
+                reply_ids = sample_reply(
+                    backend,
+                    backend.clone(t_state),
+                    teacher_prompt_ids,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_k=top_k,
+                    gen=gen,
+                )
+                text = tok.decode(reply_ids, skip_special_tokens=True).strip()
+                if not text:
+                    reply_ids = backend.encode(item.target_answer)
+                    text = item.target_answer
+            else:
+                reply_ids = backend.encode(item.target_answer)
+                text = item.target_answer
+            if not reply_ids:
+                continue
+            reply = list(reply_ids) + [eos]
+            ids = student_prefix_ids + reply
+            # Supervise ONLY the reply tokens (not the cue prompt!) so cue-indexed recall is clean
+            labels = [-100] * len(student_prefix_ids) + reply
+            teacher_ids = teacher_prompt_ids + reply
+            if score_logprobs:
+                t_tok = token_logprobs(backend, backend.clone(t_state), teacher_ids, len(teacher_prompt_ids))
+                s_tok = token_logprobs(backend, backend.init_state(), ids, len(student_prefix_ids))
+                t_lp = sum(t_tok) / len(t_tok)
+                s_lp = sum(s_tok) / len(s_tok)
+                tok_gain = [a - b for a, b in zip(t_tok, s_tok)]
+            else:
+                t_lp, s_lp, tok_gain = 0.0, 0.0, []
+            d = Dream(
+                prompt=item.student_prompt,
+                text=text,
+                ids=ids,
+                labels=labels,
+                teacher_logprob=t_lp,
+                student_logprob=s_lp,
+                session_id=item.session_id,
+                teacher_ids=teacher_ids,
+                teacher_prefix=len(teacher_prompt_ids),
+                student_prefix=len(student_prefix_ids),
+                reply_len=len(reply),
+                teacher_index=-1,
+                turn=turn_key(item.raw_turn),
+                fastweight_logprob=None,
+                token_gain=tok_gain,
+                token_fw_gain=[],
+                view=item.view,
+                fact_id=item.fact_id,
+                epistemic_class=item.epistemic_class,
+                weight=item.weight,
+            )
+            dreams.append(d)
+            log(f"[dream-v2] {item.fact_id} [{item.view}] gain {t_lp - s_lp:+.3f}: {item.student_prompt[:45]!r} -> {text[:60]!r}")
     return dreams

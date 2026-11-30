@@ -10,6 +10,7 @@ state, learning through the harness).
 from __future__ import annotations
 
 import os
+import secrets
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -182,10 +183,13 @@ class Session:
         canary_path = store.canary_path(self.model_id)
         self.suite = CanarySuite.load(canary_path) if os.path.exists(canary_path) else None
         if self.backend_kind == "qwen":
-            # a pretrained backend: load Qwen and its native tokenizer, and drive the runner through it
-            from plastic.backends.qwen import QwenBackend
+            # a pretrained backend: load Qwen and its native tokenizer, sharing one cached instance per store
+            if hasattr(store, "load_pretrained_backend"):
+                self.backend = store.load_pretrained_backend("qwen", record["checkpoint_dir"], device=self.device)
+            else:
+                from plastic.backends.qwen import QwenBackend
 
-            self.backend = QwenBackend.load(record["checkpoint_dir"], device=self.device)
+                self.backend = QwenBackend.load(record["checkpoint_dir"], device=self.device)
             self.cfg = ModelConfig(domain="text", chunk=int(record.get("chunk", 8)))
             self.model = None
             self.tokenizer: Any = _QwenTextIO(self.backend)
@@ -194,9 +198,12 @@ class Session:
             model_identity = f"qwen:{self.backend.checkpoint_digest}"
         elif self.backend_kind == "ttt":
             # a pretrained TTT-MLP/TTT-Linear model (Sun et al. 2024): genuine inner-loop fast weights, full signals
-            from plastic.backends.ttt_lm.backend import TTTBackend
+            if hasattr(store, "load_pretrained_backend"):
+                self.backend = store.load_pretrained_backend("ttt", record["checkpoint_dir"], device=self.device)
+            else:
+                from plastic.backends.ttt_lm.backend import TTTBackend
 
-            self.backend = TTTBackend.load(record["checkpoint_dir"], device=self.device)
+                self.backend = TTTBackend.load(record["checkpoint_dir"], device=self.device)
             self.cfg = ModelConfig(domain="text", chunk=int(record.get("chunk", 16)))
             self.model = None
             self.tokenizer = _TTTTextIO(self.backend)
@@ -212,6 +219,8 @@ class Session:
             self.model, self.cfg, self.hcfg, calibration=self.calibration, suite=self.suite,
             device=self.device, backend=self.backend,
         )
+        # in-memory ring buffer of the last 3 turns' pre-turn committed states for non-mutating counterfactuals
+        self._turn_snapshots: list[dict[str, Any]] = []
         state = store.load_runner_state(session_id)
         if state:
             self.runner.load_state_dict(state)
@@ -249,6 +258,7 @@ class Session:
 
     def summary(self) -> dict[str, Any]:
         s = self.runner.summary()
+        s.setdefault("budget_chunk", self.hcfg.budget_chunk)
         s.update({
             "session_id": self.session_id,
             "model_id": self.model_id,
@@ -270,6 +280,42 @@ class Session:
         return s
 
     # ------------------------------------------------------------------ text
+    def _layer_delta_norms(self, state_a: Any, state_b: Any) -> tuple[float, list[float]]:
+        """Total and per-layer L2 fast-weight delta norm between two states."""
+        try:
+            deltas = self.runner.backend.state_delta(state_a, state_b)
+        except Exception:  # noqa: BLE001
+            return 0.0, []
+        leaf_sq = [float(t.detach().float().pow(2).sum().item()) for t in deltas]
+        total = float(sum(leaf_sq) ** 0.5)
+        per_unit = 4 if self.backend_kind == "ttt" else 1
+        per_layer: list[float] = []
+        for i in range(0, len(leaf_sq), per_unit):
+            per_layer.append(float(sum(leaf_sq[i : i + per_unit]) ** 0.5))
+        return total, per_layer
+
+    def _mean_completion_logp(self, start_state: Any, prompt_ids: list[int], out_ids: list[int]) -> float | None:
+        """Mean per-token log-probability of ``out_ids`` given ``prompt_ids`` under frozen replay."""
+        if not out_ids or not prompt_ids:
+            return None
+        backend = self.runner.backend
+        try:
+            s = backend.clone(start_state)
+            logits, s, _ = backend.forward(prompt_ids, s, freeze=True, beta_scale=1.0)
+            pred_logits = [logits[-1].detach().float()]
+            if len(out_ids) > 1:
+                gen_logits, _, _ = backend.forward(out_ids[:-1], s, freeze=True, beta_scale=1.0)
+                for j in range(len(out_ids) - 1):
+                    pred_logits.append(gen_logits[j].detach().float())
+            stacked = torch.stack(pred_logits, dim=0)
+            log_probs = F.log_softmax(stacked, dim=-1)
+            target = torch.tensor(out_ids, dtype=torch.long, device=log_probs.device)
+            chosen = log_probs.gather(1, target.unsqueeze(1)).squeeze(1)
+            val = float(chosen.mean().item())
+            return val if torch.isfinite(torch.tensor(val)) else None
+        except Exception:  # noqa: BLE001
+            return None
+
     def chat(
         self,
         prompt: str,
@@ -281,8 +327,12 @@ class Session:
     ) -> ChatResult:
         if self.cfg.domain != "text" or self.tokenizer is None:
             raise ValueError("chat requires a text session")
+        pre_committed = self.runner.backend.clone(self.runner.committed)
+        pre_pos = int(self.runner.pos)
+        pre_read_only = bool(self.runner.read_only)
+        eff_seed = int(seed) if seed is not None else secrets.randbelow(2**31)
         self.runner.transactions = []
-        gen = torch.Generator().manual_seed(int(seed)) if seed is not None else None
+        gen = torch.Generator().manual_seed(eff_seed)
         completion, out_ids, ids = drive_chat_turn(
             self.runner, self.tokenizer, prompt, max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k, gen=gen
         )
@@ -290,13 +340,188 @@ class Session:
         self._persist(transactions)
         # the transaction-index range is the turn's provenance key: positions restart after a reset, indices do not
         idx = [int(r["index"]) for r in transactions if "index" in r]
+        tx_start = min(idx) if idx else None
+        tx_end = max(idx) + 1 if idx else None
+        post_committed = self.runner.backend.clone(self.runner.committed)
+        self._turn_snapshots.append({
+            "tx_start": tx_start,
+            "tx_end": tx_end,
+            "prompt": prompt,
+            "completion": completion,
+            "prompt_ids": list(ids),
+            "out_ids": list(out_ids),
+            "pre_committed": pre_committed,
+            "post_committed": post_committed,
+            "pre_pos": pre_pos,
+            "pre_read_only": pre_read_only,
+            "seed": eff_seed,
+            "temperature": temperature,
+            "top_k": top_k,
+            "max_new_tokens": max_new_tokens,
+            "had_intervention": any(t["decision"]["kind"] in ("rollback", "scale", "project") for t in transactions),
+        })
+        if len(self._turn_snapshots) > 3:
+            self._turn_snapshots = self._turn_snapshots[-3:]
         self.store.append_trace(
             self.session_id,
             {"t_unix": int(time.time()), "kind": "chat", "prompt": prompt, "completion": completion,
              "pos_end": self.runner.pos, "n_transactions": len(transactions),
-             "tx_start": (min(idx) if idx else None), "tx_end": (max(idx) + 1 if idx else None)},
+             "tx_start": tx_start, "tx_end": tx_end},
         )
         return ChatResult(prompt, completion, transactions, len(ids), len(out_ids), self.summary())
+
+    def counterfactual(
+        self,
+        prompt: str,
+        *,
+        turn_tx_start: int | None = None,
+        arms: list[str] | None = None,
+        max_new_tokens: int = 64,
+        temperature: float = 0.7,
+        top_k: int = 40,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Non-mutating matched-seed counterfactual comparison (Adapted vs Frozen vs Anchor / Unguarded)."""
+        if self.cfg.domain != "text" or self.tokenizer is None:
+            raise ValueError("counterfactual requires a text session")
+        backend = self.runner.backend
+        snap: dict[str, Any] | None = None
+        if turn_tx_start is not None:
+            for s in reversed(self._turn_snapshots):
+                if s["tx_start"] == turn_tx_start:
+                    snap = s
+                    break
+        if snap is None:
+            for s in reversed(self._turn_snapshots):
+                if s["prompt"] == prompt:
+                    snap = s
+                    break
+
+        eff_seed = int(seed) if seed is not None else (int(snap["seed"]) if snap is not None and snap["seed"] is not None else 42)
+        requested_arms = list(arms) if arms else ["frozen", "anchor"]
+        if snap is not None and snap["had_intervention"] and "unguarded" not in requested_arms and arms is None:
+            requested_arms.append("unguarded")
+
+        pre_state = backend.clone(snap["pre_committed"]) if snap is not None else backend.clone(self.runner.committed)
+        post_state = backend.clone(snap["post_committed"]) if snap is not None else backend.clone(self.runner.committed)
+        pre_read_only = bool(snap["pre_read_only"]) if snap is not None else bool(self.runner.read_only)
+
+        def _make_runner(start_state: Any, hcfg: HarnessConfig, *, read_only: bool) -> TransactionRunner:
+            r = TransactionRunner(
+                self.model, self.cfg, hcfg, calibration=self.calibration, suite=self.suite,
+                device=self.device, backend=self.backend,
+            )
+            r.committed = backend.clone(start_state)
+            r.working = backend.clone(start_state)
+            r.anchor = backend.clone(self.runner.anchor)
+            r.read_only = read_only
+            return r
+
+        def _run_arm(arm: str) -> dict[str, Any]:
+            t0 = time.perf_counter()
+            if arm == "frozen":
+                tmp = _make_runner(pre_state, HarnessConfig(log_only=True, freeze_on_alarm=False), read_only=True)
+            elif arm == "anchor":
+                tmp = _make_runner(backend.init_state(), HarnessConfig(log_only=True, freeze_on_alarm=False), read_only=True)
+            elif arm == "unguarded":
+                tmp = _make_runner(
+                    pre_state,
+                    HarnessConfig(
+                        log_only=True,
+                        freeze_on_alarm=False,
+                        enable_budget=False,
+                        enable_projection=False,
+                        learn_from_generation=self.hcfg.learn_from_generation,
+                    ),
+                    read_only=False,
+                )
+            elif arm == "adapted":
+                tmp = _make_runner(pre_state, self.hcfg, read_only=False)
+            else:
+                raise ValueError(f"unknown counterfactual arm: {arm}")
+            g = torch.Generator().manual_seed(eff_seed)
+            comp, out_ids, _ = drive_chat_turn(
+                tmp, self.tokenizer, prompt,
+                max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k, gen=g,
+            )
+            dt = time.perf_counter() - t0
+            arm_delta, _ = self._layer_delta_norms(tmp.committed, pre_state) if arm in ("unguarded", "adapted") else (0.0, [])
+            return {
+                "completion": comp,
+                "n_tokens": len(out_ids),
+                "seconds": round(dt, 4),
+                "delta_w_norm": arm_delta,
+                "_out_ids": out_ids,
+                "_committed": tmp.committed,
+            }
+
+        arm_results: dict[str, dict[str, Any]] = {}
+        for arm in requested_arms:
+            if arm in arm_results:
+                continue
+            res = _run_arm(arm)
+            arm_results[arm] = {k: v for k, v in res.items() if not k.startswith("_")}
+
+        # determine actual completion & token ids for delta_logp_vs_frozen
+        if snap is not None:
+            actual_completion = str(snap["completion"])
+            prompt_ids = list(snap["prompt_ids"])
+            actual_out_ids = list(snap["out_ids"])
+            had_intervention = bool(snap["had_intervention"])
+        else:
+            # no cached snapshot (e.g. preview prompt or server restart): run a non-mutating adapted arm
+            adapted_run = _run_arm("adapted")
+            actual_completion = str(adapted_run["completion"])
+            actual_out_ids = list(adapted_run["_out_ids"])
+            prompt_ids = self.tokenizer.encode(prompt, add_bos=(backend.position(pre_state) == 0))
+            post_state = adapted_run["_committed"]
+            had_intervention = False
+
+        # compute mean logp shift on actual completion: post-prompt adapted state vs frozen pre-turn state
+        delta_logp: float | None = None
+        if actual_out_ids and prompt_ids:
+            frozen_logp = self._mean_completion_logp(pre_state, prompt_ids, actual_out_ids)
+            # advance a temporary runner on prompt_ids only (same harness policy & pre-turn read_only state)
+            try:
+                tmp_prompt = _make_runner(pre_state, self.hcfg, read_only=pre_read_only)
+                tmp_prompt.feed_tokens(prompt_ids, source="user")
+                tmp_prompt.flush()
+                post_prompt_state = tmp_prompt.committed
+                # score actual_out_ids directly from post_prompt_state (which already saw prompt_ids)
+                logits_list = []
+                if tmp_prompt._last_logits is not None:
+                    logits_list.append(tmp_prompt._last_logits.detach().float())
+                    if len(actual_out_ids) > 1:
+                        s_gen = backend.clone(post_prompt_state)
+                        gen_logits, _, _ = backend.forward(actual_out_ids[:-1], s_gen, freeze=True, beta_scale=1.0)
+                        for j in range(len(actual_out_ids) - 1):
+                            logits_list.append(gen_logits[j].detach().float())
+                if len(logits_list) == len(actual_out_ids):
+                    stacked = torch.stack(logits_list, dim=0)
+                    lp = F.log_softmax(stacked, dim=-1)
+                    target = torch.tensor(actual_out_ids, dtype=torch.long, device=lp.device)
+                    adapted_logp = float(lp.gather(1, target.unsqueeze(1)).squeeze(1).mean().item())
+                    if frozen_logp is not None and torch.isfinite(torch.tensor(adapted_logp)):
+                        delta_logp = adapted_logp - frozen_logp
+            except Exception:  # noqa: BLE001
+                delta_logp = None
+
+        turn_delta_w_norm, per_layer_delta_w = self._layer_delta_norms(post_state, pre_state)
+        total_drift_from_anchor, _ = self._layer_delta_norms(post_state, self.runner.anchor)
+
+        return {
+            "seed": eff_seed,
+            "prompt": prompt,
+            "turn_tx_start": snap["tx_start"] if snap is not None else turn_tx_start,
+            "matched_snapshot": snap is not None,
+            "had_intervention": had_intervention,
+            "actual_completion": actual_completion,
+            "delta_logp_vs_frozen": delta_logp,
+            "turn_delta_w_norm": turn_delta_w_norm,
+            "total_drift_from_anchor": total_drift_from_anchor,
+            "per_layer_delta_w": per_layer_delta_w,
+            "arms": arm_results,
+        }
 
     # ------------------------------------------------------------------ physics
     def physics_episode(
@@ -353,8 +578,15 @@ class Session:
 
     # ------------------------------------------------------------------ control
     def reset(self) -> dict[str, Any]:
+        tx_index = int(self.runner.n_transactions)
         self.runner.reset()
-        return self._persist([])
+        self._turn_snapshots.clear()
+        meta = self._persist([])
+        self.store.append_trace(
+            self.session_id,
+            {"t_unix": int(time.time()), "kind": "reset", "tx_index": tx_index, "pos_end": 0, "n_transactions": 0},
+        )
+        return meta
 
     def resume(self) -> dict[str, Any]:
         self.runner.resume()

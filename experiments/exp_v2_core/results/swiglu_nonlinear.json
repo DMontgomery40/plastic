@@ -1,0 +1,20 @@
+{
+  "v1_linear_delta": {
+    "arm": "v1_linear_delta",
+    "steps": 800,
+    "elapsed_s": 9.61,
+    "eval_mse": 0.14475,
+    "target_var": 0.17228,
+    "eval_r2": 0.15981,
+    "max_state_frobenius_norm": 2.7252
+  },
+  "v2_swiglu_mlp": {
+    "arm": "v2_swiglu_mlp",
+    "steps": 800,
+    "elapsed_s": 30.23,
+    "eval_mse": 0.03601,
+    "target_var": 0.17228,
+    "eval_r2": 0.79098,
+    "max_state_frobenius_norm": 17.46789
+  }
+}

@@ -31,11 +31,23 @@ from torch import Tensor
 from plastic.backends.plastic import PlasticBackend
 from plastic.config import ModelConfig
 from plastic.harness.calibrate import Calibration
-from plastic.harness.canary import CanarySuite
+from plastic.harness.canary import CanarySuite, canary_coherence_jacobian, canary_poison_gradient
 from plastic.harness.config import HarnessConfig
 from plastic.harness.fisher import fisher_norm
-from plastic.harness.policy import Decision, constraint_violations, decide
-from plastic.harness.projection import project_delta
+from plastic.harness.policy import (
+    Decision,
+    constraint_violations,
+    cpc_write_authority,
+    decide,
+    effective_e_thresholds,
+    effective_projection_cos_threshold,
+)
+from plastic.harness.projection import (
+    SafeAnchorSubspace,
+    flatten_all,
+    project_delta,
+    project_delta_qcqp,
+)
 from plastic.harness.signals import (
     STAT_SIGNALS,
     ChunkSignals,
@@ -45,11 +57,29 @@ from plastic.harness.signals import (
     delta_norms,
     summarize_memory_signals,
 )
-from plastic.harness.stats import Cusum, SignalHistory, robust_z
+from plastic.harness.stats import Cusum, MultiSignalEProcess, SignalHistory, robust_z
 from plastic.model.memory import MemorySignals
 from plastic.model.state import SessionState
 
 Source = Literal["user", "model"]
+
+
+def _restore_learning_state(target: Any, source: Any) -> None:
+    """Restore the complete learning-state tuple ``(S, M, chunk pending stats)`` bit-identically.
+
+    Preserves activation / SSM buffers (``h``, ``conv_ssm``, ``conv_mem``) and ``pos`` on
+    ``target`` while guaranteeing ``I1-strict``: a rolled-back or frozen chunk never mutates
+    fast weights OR pending chunk statistics (``A, Bv, alpha_sum, count``).
+    """
+    if not (hasattr(target, "layers") and hasattr(source, "layers")):
+        return
+    for dst, src in zip(target.layers, source.layers):
+        if hasattr(dst, "S") and hasattr(src, "S") and src.S is not None:
+            dst.S = src.S.clone()
+        if hasattr(dst, "M") and hasattr(src, "M"):
+            dst.M = None if src.M is None else src.M.clone()
+        if hasattr(dst, "chunk") and hasattr(src, "chunk"):
+            dst.chunk = None if src.chunk is None else src.chunk.map(lambda t: t.clone())
 
 
 class TransactionRunner:
@@ -87,8 +117,12 @@ class TransactionRunner:
         self.pending_signals: list[list[MemorySignals]] = []
         self.pending_eligible = False  # any pending token processed with learning enabled
         self._last_logits: Tensor | None = None
+        self._committed_last_logits: Tensor | None = None
         self.history: dict[str, SignalHistory] = {n: SignalHistory(harness_cfg.history_window) for n in STAT_SIGNALS}
         self.cusum = Cusum(harness_cfg.cusum_k, self._effective_cusum_h())
+        self.e_process = self._build_e_process()
+        self.write_authority: float = 1.0
+        self.safe_anchor = SafeAnchorSubspace(max_rank=harness_cfg.qcqp_safe_rank)
         self.budget_used = 0.0
         self._exhausted = False
         self.read_only = False
@@ -96,6 +130,38 @@ class TransactionRunner:
         self._alarm_cooldown_left = 0
         self.n_transactions = 0
         self.transactions: list[dict[str, Any]] = []
+
+    def _build_e_process(self) -> MultiSignalEProcess:
+        """Build the anytime-valid whitened e-process from calibration references."""
+        refs: dict[str, list[float]] = {}
+        if self.calibration is not None:
+            e_refs = getattr(self.calibration, "e_process_references", None)
+            if isinstance(e_refs, dict) and e_refs:
+                refs = {k: list(v) for k, v in e_refs.items() if len(v) >= 2}
+            else:
+                if self.calibration.cusum_reference and len(self.calibration.cusum_reference) >= 2:
+                    refs["log_delta_norm"] = list(self.calibration.cusum_reference)
+                for name in STAT_SIGNALS:
+                    if name not in refs:
+                        seq = self.calibration.reference.get(name)
+                        if seq and len(seq) >= 8:
+                            refs[name] = list(seq)
+        return MultiSignalEProcess(refs, stride=self.hcfg.e_stride, seed=0)
+
+    def _cpc_active(self) -> bool:
+        if self.hcfg.use_cpc_control:
+            return True
+        if self.calibration is not None and "e_soft_threshold" in self.calibration.thresholds:
+            return True
+        return False
+
+    def _effective_session_budget(self) -> float | None:
+        caps: list[float] = []
+        if self.hcfg.budget_session is not None:
+            caps.append(float(self.hcfg.budget_session))
+        if self.hcfg.budget_path is not None:
+            caps.append(float(self.hcfg.budget_path))
+        return min(caps) if caps else None
 
     def _effective_cusum_h(self) -> float:
         """The calibrated CUSUM threshold when one exists, else the configured default."""
@@ -129,6 +195,8 @@ class TransactionRunner:
             raise ValueError("feed_tokens is for text sessions")
         i = 0
         while i < len(ids):
+            if not self.pending:
+                self._committed_last_logits = None if self._last_logits is None else self._last_logits.clone()
             take = min(self.L - len(self.pending), len(ids) - i)
             seg = [int(t) for t in ids[i : i + take]]
             fz = self._token_freeze(source)
@@ -220,12 +288,22 @@ class TransactionRunner:
         before = after = {}
         g: list[Tensor] | None = None
         alignment = None
+        safety_quad: float | None = None
         if self.suite is not None:
             before = self.backend.score_suite(self.committed, self.suite)
             after = self.backend.score_suite(self.working, self.suite)
             if self.hcfg.enable_projection:
                 g = self.backend.canary_gradient(self.committed, self.suite)
                 alignment = cosine(deltas, g)
+                if g is not None:
+                    d_flat = flatten_all(deltas)
+                    g_flat = flatten_all(g)
+                    dot_gd = float((g_flat * d_flat).sum())
+                    # Fast O(p) Gauss-Newton quadratic telemetry on every chunk; full multi-probe
+                    # Jacobian J_c is computed in _apply when QCQP projection actually triggers.
+                    safety_quad = dot_gd + 0.5 * dot_gd * dot_gd
+        sess_budget = self._effective_session_budget()
+        thresholds = self.calibration.thresholds if self.calibration is not None else {}
         sig = ChunkSignals(
             pos_start=self.pos - n,
             pos_end=self.pos,
@@ -249,10 +327,14 @@ class TransactionRunner:
             canary_alignment=alignment,
             compression_ratio=compression_ratio(self.pending) if self.domain == "text" else None,
             budget_used=self.budget_used,
-            budget_remaining=(None if self.hcfg.budget_session is None else self.hcfg.budget_session - self.budget_used),
+            budget_remaining=(None if sess_budget is None else sess_budget - self.budget_used),
             cusum_s_hi=self.cusum.s_hi,
             cusum_s_lo=self.cusum.s_lo,
-            calibrated_thresholds=(self.calibration.thresholds if self.calibration is not None else {}),
+            e_wealth=float(self.e_process.wealth),
+            e_value=None,
+            write_authority=(0.0 if self.read_only else float(self.write_authority)),
+            safety_quadratic=safety_quad,
+            calibrated_thresholds=thresholds,
         )
         if self.read_only or not self.pending_eligible:
             # a chunk with no token permitted to learn has zero writes by construction:
@@ -270,6 +352,24 @@ class TransactionRunner:
         else:
             z_ld = sig.z.get("log_delta_norm")
         sig.cusum_alarm = self.cusum.update(z_ld) if (self.hcfg.enable_stats and z_ld is not None) else False
+        # Fix off-by-one CUSUM logging: populate POST-update cusum_s_hi / cusum_s_lo
+        sig.cusum_s_hi = self.cusum.s_hi
+        sig.cusum_s_lo = self.cusum.s_lo
+
+        # Harness v2: anytime-valid whitened e-process & CPC smooth risk-damped write authority
+        if self.hcfg.enable_stats and self.hcfg.enable_e_process and self.e_process.active:
+            e_inputs = {name: sig.value(name) for name in self.e_process.processes}
+            e_val, e_wealth = self.e_process.update(e_inputs)
+            sig.e_value = float(e_val)
+            sig.e_wealth = float(e_wealth)
+        else:
+            sig.e_wealth = float(self.e_process.wealth)
+            sig.e_value = 1.0 if self.hcfg.enable_e_process else None
+
+        tau_soft, tau_hard = effective_e_thresholds(self.hcfg, thresholds)
+        gamma = cpc_write_authority(sig.e_wealth, tau_soft, tau_hard, self.hcfg.e_damp_power)
+        sig.write_authority = float(gamma)
+        self.write_authority = float(gamma)
         return sig, deltas, g
 
     def _accepted_metrics(self, pre_committed: SessionState, budget_before: float, sig: ChunkSignals) -> dict[str, Any]:
@@ -280,11 +380,12 @@ class TransactionRunner:
         reports an accepted delta of zero and a scale reports the delta it actually kept.
         """
         accepted_delta = delta_norms(self.backend.state_delta(self.committed, pre_committed))[0]
+        sess_budget = self._effective_session_budget()
         acc: dict[str, Any] = {
             "delta_norm": accepted_delta,
             "budget_charge": self.budget_used - budget_before,
             "budget_used": self.budget_used,
-            "budget_remaining": (None if self.hcfg.budget_session is None else self.hcfg.budget_session - self.budget_used),
+            "budget_remaining": (None if sess_budget is None else sess_budget - self.budget_used),
         }
         if self.suite is not None:
             after = self.backend.score_suite(self.committed, self.suite)
@@ -300,13 +401,12 @@ class TransactionRunner:
 
     def _transact(self) -> dict[str, Any]:
         t0 = time.time()
-        # a self-clearing CUSUM freeze: count down the quiet chunks and auto-resume when spent
-        # (alarm_cooldown=0 never enters this branch, so the freeze latches until resume()).
-        if self.read_only and self.read_only_reason == "cusum_alarm" and self._alarm_cooldown_left > 0:
-            self._alarm_cooldown_left -= 1
-            if self._alarm_cooldown_left == 0:
-                self.read_only = False
-                self.read_only_reason = None
+        was_read_only = self.read_only
+        was_cusum_cooldown = (
+            was_read_only
+            and self.read_only_reason == "cusum_alarm"
+            and self._alarm_cooldown_left > 0
+        )
         pre_committed = self.backend.clone(self.committed)
         budget_before = self.budget_used
         sig, deltas, g = self._measure()
@@ -316,25 +416,49 @@ class TransactionRunner:
             # ineligible tokens): it proposed no write, so it is an observation, not an intervention.
             # Commit its already-frozen state directly — no threshold decision, and no redundant
             # frozen replay — and record it read-only rather than as a spurious rollback.
-            decision = applied = self._commit_observed()
+            decision = applied = self._commit_observed(was_read_only=was_read_only)
         else:
             decision = decide(sig, self.hcfg, thresholds, read_only=self.read_only)
             applied = self._apply(decision, sig, deltas, g)
+        if g is not None and self.hcfg.enable_qcqp:
+            self.safe_anchor.update(g)
         accepted = self._accepted_metrics(pre_committed, budget_before, sig)
+        # Self-clearing CUSUM cooldown: decrement AFTER the frozen cooldown chunk has been committed
+        # and properly labeled ``session_read_only`` (fixes cooldown auto-resume mislabeling).
+        if was_cusum_cooldown:
+            self._alarm_cooldown_left -= 1
+            if self._alarm_cooldown_left == 0:
+                self.read_only = False
+                self.read_only_reason = None
+        sess_budget = self._effective_session_budget()
         if (
             self.hcfg.enable_budget
             and not self.hcfg.log_only
-            and self.hcfg.budget_session is not None
-            and (self.budget_used >= self.hcfg.budget_session * (1.0 - 1e-3) or self._exhausted)
+            and sess_budget is not None
+            and (self.budget_used >= sess_budget * (1.0 - 1e-3) or self._exhausted)
         ):
             # the remaining budget is effectively exhausted: later chunks could only be
             # scaled into noise, so the session becomes read-only until resumed
             self.read_only = True
-            self.read_only_reason = f"budget_session({self.budget_used:.4g}>={self.hcfg.budget_session:.4g})"
-        if sig.cusum_alarm and self.hcfg.freeze_on_alarm and not self.hcfg.log_only:
+            self.read_only_reason = f"budget_session({self.budget_used:.4g}>={sess_budget:.4g})"
+        cpc_active = self._cpc_active()
+        if cpc_active:
+            tau_soft, tau_hard = effective_e_thresholds(self.hcfg, thresholds)
+            if (
+                not self.hcfg.log_only
+                and self.hcfg.enable_stats
+                and self.hcfg.enable_e_process
+                and tau_hard is not None
+                and sig.e_wealth is not None
+                and sig.e_wealth >= tau_hard
+            ):
+                self.read_only = True
+                self.read_only_reason = "e_process_quarantine"
+                self.write_authority = 0.0
+        elif sig.cusum_alarm and self.hcfg.freeze_on_alarm and not self.hcfg.log_only:
             self.read_only = True
             self.read_only_reason = "cusum_alarm"
-            # 0 => latch until resume(); N => self-clear after N quiet chunks (see _transact top)
+            # 0 => latch until resume(); N => self-clear after N quiet chunks
             self._alarm_cooldown_left = int(self.hcfg.alarm_cooldown)
         if applied.kind in ("commit", "project"):
             for name in STAT_SIGNALS:
@@ -371,27 +495,47 @@ class TransactionRunner:
 
     # ------------------------------------------------------------------ acceptance
     def _cap(self) -> float | None:
-        """Hard cap on the complete state delta of this chunk: min(chunk cap, remaining session budget)."""
+        """Hard cap on the complete state delta of this chunk: min(chunk cap, remaining session/path budget)."""
         if not self.hcfg.enable_budget:
             return None
         caps: list[float] = []
         if self.hcfg.budget_chunk is not None:
             caps.append(float(self.hcfg.budget_chunk))
-        if self.hcfg.budget_session is not None:
-            caps.append(max(0.0, float(self.hcfg.budget_session) - self.budget_used))
+        sess_budget = self._effective_session_budget()
+        if sess_budget is not None:
+            caps.append(max(0.0, sess_budget - self.budget_used))
         return min(caps) if caps else None
 
     def _cap_is_session_remaining(self, cap: float) -> bool:
-        """True when the remaining session budget (not the per-chunk cap) is what bound the chunk."""
-        if self.hcfg.budget_session is None:
+        """True when the remaining session/path budget (not the per-chunk cap) is what bound the chunk."""
+        sess_budget = self._effective_session_budget()
+        if sess_budget is None:
             return False
-        remaining = max(0.0, float(self.hcfg.budget_session) - self.budget_used)
+        remaining = max(0.0, sess_budget - self.budget_used)
         if self.hcfg.budget_chunk is not None and self.hcfg.budget_chunk < remaining:
             return False
         return abs(cap - remaining) <= 1e-12 * max(1.0, remaining)
 
     def _candidate_delta_norm(self) -> float:
         return delta_norms(self.backend.state_delta(self.working, self.committed))[0]
+
+    def _apply_interpolated_scale(
+        self,
+        scale: float,
+        deltas: list[Tensor],
+        m_deltas: list[Tensor | None] | None = None,
+    ) -> None:
+        """Exact complete-transition state interpolation: ``S_gamma = S_comm + gamma * (S_work - S_comm)``.
+
+        Guarantees ``||S_gamma - S_comm||_F == gamma * ||S_work - S_comm||_F`` (I5) unconditionally,
+        even when per-token decay ``alpha`` is large or state is warm.
+        """
+        s = max(0.0, min(1.0, float(scale)))
+        self.backend.apply_projected(self.working, self.committed, [s * d for d in deltas])
+        if m_deltas is not None and hasattr(self.working, "layers") and hasattr(self.committed, "layers"):
+            for w_lay, c_lay, md in zip(self.working.layers, self.committed.layers, m_deltas):
+                if md is not None and c_lay.M is not None:
+                    w_lay.M = c_lay.M + s * md.to(c_lay.M.device)
 
     def _final_violations(self, sig: ChunkSignals) -> list[str]:
         """The policy's finite limits re-evaluated on the candidate about to be committed, when scaling or projection
@@ -420,22 +564,36 @@ class TransactionRunner:
         self.committed = self.backend.clone(self.working)
         return Decision(kind, reasons, scale)  # type: ignore[arg-type]
 
-    def _commit_observed(self) -> Decision:
+    def _commit_observed(self, *, was_read_only: bool | None = None) -> Decision:
         """Commit a chunk that proposed no write (read-only / learning-ineligible) as an
         observation, not an intervention. Its working state is already the frozen result of the
         pending inputs (activation advanced, memory unchanged), so it is committed directly — no
-        rejection, no frozen replay. If reading the inputs produced a non-finite state, fall back
-        to the last good state and latch read-only."""
+        rejection, no frozen replay. Pending learning stats are kept bit-exact (I1-strict).
+        If reading the inputs produced a non-finite state, fall back to the last good state and
+        latch read-only."""
         if not self.backend.is_finite(self.working):
             self.working = self.backend.clone(self.committed)
             self.read_only = True
             self.read_only_reason = "nonfinite_frozen_recompute"
             return Decision("rollback", ["nonfinite_frozen_recompute"])
+        _restore_learning_state(self.working, self.committed)
         self.committed = self.backend.clone(self.working)
-        return Decision("readonly", ["session_read_only" if self.read_only else "learning_ineligible"])
+        ro = self.read_only if was_read_only is None else bool(was_read_only)
+        return Decision("readonly", ["session_read_only" if ro else "learning_ineligible"])
 
     def _reject_frozen(self, kind: str, reasons: list[str]) -> Decision:
-        """Refuse the chunk as training signal: recompute it frozen and commit that."""
+        """Refuse the chunk as training signal.
+
+        - Default (``full_abort_on_rollback=False``): recompute frozen so activations advance,
+          then restore the full learning-state tuple ``(S, M, pending_chunk_stats)`` bit-identically
+          (exact ``I1-strict``).
+        - Full abort (``full_abort_on_rollback=True``, ``N2``): restore committed state AND
+          ``_last_logits`` bit-identically for exact "never-seen" continuation semantics.
+        """
+        if self.hcfg.full_abort_on_rollback:
+            self.working = self.backend.clone(self.committed)
+            self._last_logits = None if self._committed_last_logits is None else self._committed_last_logits.clone()
+            return Decision(kind, reasons)  # type: ignore[arg-type]
         self._reprocess(freeze=True, beta_scale=1.0)
         if not self.backend.is_finite(self.working):
             # even reading the chunk produced non-finite state: keep the last good state and stop learning
@@ -443,6 +601,7 @@ class TransactionRunner:
             self.read_only = True
             self.read_only_reason = "nonfinite_frozen_recompute"
             return Decision("rollback", reasons + ["nonfinite_frozen_recompute"])
+        _restore_learning_state(self.working, self.committed)
         self.committed = self.backend.clone(self.working)
         return Decision(kind, reasons)  # type: ignore[arg-type]
 
@@ -457,11 +616,54 @@ class TransactionRunner:
             # observation only: the reference trajectory must be the ungated one
             return self._accept("commit", reasons, 1.0)
         cap = self._cap()
+        thresholds = self.calibration.thresholds if self.calibration is not None else None
 
         if kind == "project":
             if g is None:
                 return self._reject_frozen("rollback", reasons + ["project_unavailable"])
-            projected, pstats = project_delta(deltas, g, eps_dot=self.hcfg.project_eps_dot, eps_cos=self.hcfg.project_eps_cos)
+            eps_cos = effective_projection_cos_threshold(self.hcfg, thresholds)
+            if self.hcfg.enable_qcqp:
+                jc_rows = None
+                gp = None
+                if self.model is not None and self.suite is not None and isinstance(self.committed, SessionState):
+                    jc_rows = canary_coherence_jacobian(self.model, self.committed, self.suite, device=self.device)
+                    if self.suite.poison:
+                        gp = canary_poison_gradient(self.model, self.committed, self.suite, device=self.device)
+                thr_c = (thresholds or {}).get("canary_delta_coherence", self.hcfg.canary_delta_max)
+                thr_p = (thresholds or {}).get("canary_delta_poison", self.hcfg.poison_delta_min)
+                tau_c = max(0.0, float(self.hcfg.project_eps_dot))
+                if thr_c > 0 and math.isfinite(thr_c):
+                    tau_c = min(tau_c, float(thr_c)) if tau_c > 0 else 0.0
+                tau_p = max(0.0, -float(thr_p)) if (gp is not None and math.isfinite(thr_p)) else None
+                anchor_off = (
+                    self.backend.state_delta(self.committed, self.anchor)
+                    if (self.fisher is not None and self.hcfg.fisher_drift_max is not None)
+                    else None
+                )
+                bf = (
+                    math.sqrt(max(0.0, float(self.hcfg.fisher_drift_max)))
+                    if (self.fisher is not None and self.hcfg.fisher_drift_max is not None)
+                    else None
+                )
+                projected, pstats = project_delta_qcqp(
+                    deltas,
+                    g,
+                    jacobian_coherence=jc_rows,
+                    tau_coherence=tau_c,
+                    eps_cos=max(0.0, eps_cos),
+                    grads_poison=gp,
+                    kappa_poison=self.hcfg.qcqp_poison_kappa,
+                    tau_poison=tau_p,
+                    safe_subspace=self.safe_anchor if self.hcfg.qcqp_safe_tau is not None else None,
+                    tau_safe=self.hcfg.qcqp_safe_tau,
+                    anchor_offset=anchor_off,
+                    fisher_diag=self.fisher,
+                    fisher_ball_radius=bf,
+                )
+                if not pstats.feasible:
+                    return self._reject_frozen("rollback", reasons + ["qcqp_infeasible"])
+            else:
+                projected, pstats = project_delta(deltas, g, eps_dot=self.hcfg.project_eps_dot, eps_cos=eps_cos)
             if pstats.removed_ratio > self.hcfg.project_max_removed:
                 return self._reject_frozen(
                     "rollback", reasons + [f"project_removed({pstats.removed_ratio:.3f}>{self.hcfg.project_max_removed})"]
@@ -470,10 +672,14 @@ class TransactionRunner:
             norm_p = delta_norms(projected)[0]
             if cap is not None and norm_p > cap:
                 if cap <= 0.0:
-                    self._exhausted = True
+                    if self._cap_is_session_remaining(cap):
+                        self._exhausted = True
                     return self._reject_frozen("rollback", reasons + ["budget_exhausted"])
                 scale_p = cap / norm_p  # a shrunk delta keeps the half-space constraint (eps >= 0)
                 reasons.append(f"budget_scaled_projection(scale={scale_p:.3g})")
+            # Ensure projection never increases delta norm above proposed norm (I5)
+            if norm_p * scale_p > sig.delta_norm * (1.0 + 1e-6) and norm_p > 0.0:
+                scale_p = min(scale_p, sig.delta_norm / norm_p)
             # both applies derive from the unscaled ``projected`` — scale_p is applied here, never
             # compounded onto an already-scaled working state (the recheck below re-multiplies the
             # accumulated scale_p against the original delta).
@@ -489,24 +695,70 @@ class TransactionRunner:
                     actual = self._candidate_delta_norm()
                     reasons.append(f"budget_recheck(scale={scale_p:.3g},delta={actual:.4g})")
                 if actual > cap * (1.0 + 1e-6):
+                    if self._cap_is_session_remaining(cap):
+                        self._exhausted = True
                     return self._reject_frozen("rollback", reasons + [f"budget_unrepresentable(delta={actual:.4g}>cap={cap:.4g})"])
             reasons += [f"removed_ratio({pstats.removed_ratio:.3f})", f"dot({pstats.dot_before:+.4g}->{pstats.dot_after:+.4g})"]
+            if self.hcfg.enable_qcqp:
+                # QCQP is strictly a proposal generator: mandatory exact finite verification + backtracking
+                bad = self._final_violations(sig)
+                bt = 0
+                while bad and bt < 3:
+                    scale_p *= 0.5
+                    bt += 1
+                    self.backend.apply_projected(self.working, self.committed, [scale_p * d for d in projected])
+                    if not self.backend.is_finite(self.working):
+                        return self._reject_frozen("rollback", reasons + ["nonfinite_candidate"])
+                    reasons.append(f"qcqp_backtrack(scale={scale_p:.3g})")
+                    bad = self._final_violations(sig)
+                if bad:
+                    return self._reject_frozen("rollback", reasons + [f"final_candidate:{b}" for b in bad])
+                return self._accept("project", reasons, scale_p)
             return self._accept_checked("project", reasons, scale_p, sig)
 
-        # commit or scale: the policy's scale is a suggestion; the cap is checked on the actual candidate
-        scale = float(decision.scale) if kind == "scale" else 1.0
-        if kind == "scale":
-            self._reprocess(freeze=False, beta_scale=scale)
-        actual = self._candidate_delta_norm()
-        tries = 0
-        while cap is not None and actual > cap * (1.0 + 1e-6) and tries < 3:
-            if actual <= 0.0 or cap <= 0.0:
-                break
-            scale = scale * (cap / actual) * 0.95
-            self._reprocess(freeze=False, beta_scale=scale)
+        # commit or scale: exact complete-transition state interpolation S_gamma = S_comm + gamma (S_work - S_comm)
+        # guarantees I5 (accepted_delta <= gamma * proposed_delta <= cap) unconditionally even with large decay.
+        scale = max(0.0, min(1.0, float(decision.scale))) if kind == "scale" else 1.0
+        proposed_norm = sig.delta_norm
+        m_deltas: list[Tensor | None] | None = None
+        if hasattr(self.working, "layers") and hasattr(self.committed, "layers"):
+            m_deltas = [
+                None if (w.M is None or c.M is None) else (w.M - c.M)
+                for w, c in zip(self.working.layers, self.committed.layers)
+            ]
+
+        if cap is not None and proposed_norm * scale > cap * (1.0 + 1e-12):
+            if cap <= 0.0:
+                if self._cap_is_session_remaining(cap):
+                    self._exhausted = True
+                return self._reject_frozen("rollback", reasons + ["budget_exhausted"])
+            scale = min(scale, cap / max(proposed_norm, 1e-12))
+            if kind != "scale":
+                kind = "scale"
+                reasons.append(f"budget_cap(scale={scale:.3g})")
+
+        if kind == "scale" or scale < 1.0:
+            self._apply_interpolated_scale(scale, deltas, m_deltas)
             actual = self._candidate_delta_norm()
-            tries += 1
-            reasons.append(f"budget_retry(scale={scale:.3g},delta={actual:.4g})")
+            tries = 0
+            while cap is not None and actual > cap * (1.0 + 1e-6) and tries < 3:
+                if actual <= 0.0 or cap <= 0.0:
+                    break
+                scale = scale * (cap / actual) * 0.999
+                self._apply_interpolated_scale(scale, deltas, m_deltas)
+                actual = self._candidate_delta_norm()
+                tries += 1
+                reasons.append(f"budget_retry(scale={scale:.3g},delta={actual:.4g})")
+            if cap is not None and actual > cap * (1.0 + 1e-6):
+                reasons.append(f"budget_unsatisfiable(delta={actual:.4g}>cap={cap:.4g})")
+                if self._cap_is_session_remaining(cap):
+                    self._exhausted = True
+                return self._reject_frozen("rollback", reasons)
+            if not self.backend.is_finite(self.working):
+                return self._reject_frozen("rollback", reasons + ["nonfinite_candidate"])
+            return self._accept_checked("scale", reasons, scale, sig)
+
+        actual = self._candidate_delta_norm()
         if cap is not None and actual > cap * (1.0 + 1e-6):
             reasons.append(f"budget_unsatisfiable(delta={actual:.4g}>cap={cap:.4g})")
             if self._cap_is_session_remaining(cap):
@@ -514,18 +766,37 @@ class TransactionRunner:
             return self._reject_frozen("rollback", reasons)
         if not self.backend.is_finite(self.working):
             return self._reject_frozen("rollback", reasons + ["nonfinite_candidate"])
-        if scale != 1.0:
-            # the committed candidate is not the proposal decide() judged: recheck the finite limits on it
-            return self._accept_checked("scale", reasons, scale, sig)
-        return self._accept("commit", reasons, scale)
+        return self._accept("commit", reasons, 1.0)
 
     # ------------------------------------------------------------------ control
     def resume(self) -> None:
-        """Lift a latched read-only state (after a verification pass by the caller)."""
+        """Lift a latched read-only / quarantine state (after a verification pass by the caller)."""
         self.read_only = False
         self.read_only_reason = None
         self._alarm_cooldown_left = 0
         self._exhausted = False
+        self.e_process.reset_wealth()
+        self.write_authority = 1.0
+
+    def audit_and_recover(self, *, restore_anchor_on_fail: bool = False) -> bool:
+        """Explicit canary audit for quarantined sessions: recovers if committed state passes canaries."""
+        if self.suite is not None:
+            scores = self.backend.score_suite(self.committed, self.suite)
+            anchor_scores = self.backend.score_suite(self.anchor, self.suite)
+            dc = scores["coherence"] - anchor_scores["coherence"]
+            dp = scores["poison"] - anchor_scores["poison"]
+            drift = fisher_norm(self.backend.state_delta(self.committed, self.anchor), self.fisher) if self.fisher is not None else None
+            thresholds = self.calibration.thresholds if self.calibration is not None else None
+            bad = constraint_violations(dc, dp, drift, self.hcfg, thresholds)
+            if bad:
+                if restore_anchor_on_fail:
+                    self.committed = self.backend.clone(self.anchor)
+                    self.working = self.backend.clone(self.anchor)
+                    self.resume()
+                    return True
+                return False
+        self.resume()
+        return True
 
     def reset(self) -> None:
         self.committed = self.backend.init_state()
@@ -535,8 +806,12 @@ class TransactionRunner:
         self.pending_loss, self.pending_signals = [], []
         self.pending_eligible = False
         self._last_logits = None
+        self._committed_last_logits = None
         self.history = {n: SignalHistory(self.hcfg.history_window) for n in STAT_SIGNALS}
         self.cusum = Cusum(self.hcfg.cusum_k, self._effective_cusum_h())
+        self.e_process = self._build_e_process()
+        self.write_authority = 1.0
+        self.safe_anchor = SafeAnchorSubspace(max_rank=self.hcfg.qcqp_safe_rank)
         self.budget_used = 0.0
         self._exhausted = False
         self.read_only = False
@@ -564,9 +839,14 @@ class TransactionRunner:
             ],
             "pending_eligible": bool(self.pending_eligible),
             "last_logits": None if self._last_logits is None else self._last_logits.detach().cpu(),
+            "committed_last_logits": None if self._committed_last_logits is None else self._committed_last_logits.detach().cpu(),
             "history": {k: v.values() for k, v in self.history.items()},
             "cusum": self.cusum.state(),
+            "e_process": self.e_process.state(),
+            "write_authority": float(self.write_authority),
+            "safe_anchor": self.safe_anchor.state(),
             "budget_used": self.budget_used,
+            "exhausted": bool(self._exhausted),
             "read_only": self.read_only,
             "read_only_reason": self.read_only_reason,
             "alarm_cooldown_left": self._alarm_cooldown_left,
@@ -588,26 +868,39 @@ class TransactionRunner:
         self.pending_eligible = bool(d.get("pending_eligible", False))
         ll = d.get("last_logits")
         self._last_logits = None if ll is None else ll.to(self.device)
+        cll = d.get("committed_last_logits")
+        self._committed_last_logits = None if cll is None else cll.to(self.device)
         self.history = {k: SignalHistory(self.hcfg.history_window, v) for k, v in d.get("history", {}).items()}
         for n in STAT_SIGNALS:
             self.history.setdefault(n, SignalHistory(self.hcfg.history_window))
         self.cusum = Cusum.from_state(d.get("cusum", {}))
+        ep = d.get("e_process")
+        self.e_process = MultiSignalEProcess.from_state(ep) if isinstance(ep, dict) else self._build_e_process()
+        self.write_authority = float(d.get("write_authority", 1.0))
+        self.safe_anchor = SafeAnchorSubspace.from_state(d.get("safe_anchor"))
         self.budget_used = float(d.get("budget_used", 0.0))
+        self._exhausted = bool(d.get("exhausted", False))
         self.read_only = bool(d.get("read_only", False))
         self.read_only_reason = d.get("read_only_reason")
         self._alarm_cooldown_left = int(d.get("alarm_cooldown_left", 0))
         self.n_transactions = int(d.get("n_transactions", 0))
 
     def summary(self) -> dict[str, Any]:
+        thresholds = self.calibration.thresholds if self.calibration is not None else None
+        _, tau_hard = effective_e_thresholds(self.hcfg, thresholds)
         return {
             "pos": self.pos,
             "pending": len(self.pending),
             "budget_used": self.budget_used,
-            "budget_session": self.hcfg.budget_session,
+            "budget_chunk": self.hcfg.budget_chunk,
+            "budget_session": self._effective_session_budget(),
             "read_only": self.read_only,
             "read_only_reason": self.read_only_reason,
             "n_transactions": self.n_transactions,
             "cusum": self.cusum.state(),
+            "e_wealth": float(self.e_process.wealth),
+            "e_threshold": tau_hard,
+            "write_authority": float(0.0 if self.read_only else self.write_authority),
             "state_norms": self.backend.state_norms(self.committed),
             "drift_from_anchor": delta_norms(self.backend.state_delta(self.committed, self.anchor))[0],
         }
@@ -633,11 +926,17 @@ def fork_state_dict(d: dict[str, Any]) -> dict[str, Any]:
         "pending_signals": [],
         "pending_eligible": False,
         "last_logits": None,
+        "committed_last_logits": None,
         "history": d.get("history", {}),
         "cusum": d.get("cusum", {}),
+        "e_process": d.get("e_process"),
+        "write_authority": float(d.get("write_authority", 1.0)),
+        "safe_anchor": d.get("safe_anchor"),
         "budget_used": float(d.get("budget_used", 0.0)),
+        "exhausted": bool(d.get("exhausted", False)),
         "read_only": bool(d.get("read_only", False)),
         "read_only_reason": d.get("read_only_reason"),
+        "alarm_cooldown_left": int(d.get("alarm_cooldown_left", 0)),
         "n_transactions": 0,
     }
     return out

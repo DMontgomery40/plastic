@@ -298,7 +298,10 @@ def test_sleep_config_validation():
     SleepConfig(session_loss="assistant").validate()
     with pytest.raises(ValueError):
         SleepConfig(session_loss="user").validate()
-    for bad in ({"method": "nap"}, {"target": "lora"}, {"steps": 0}, {"replay_ratio": 1.5}, {"anchor_lambda": -0.1}, {"lr": 0.0}, {"seq_len": 8}, {"provenance": "some"}, {"prompt_loss_weight": 1.5}):
+    SleepConfig(target="lora").validate()
+    SleepConfig(target="dual").validate()
+    SleepConfig.v2().validate()
+    for bad in ({"method": "nap"}, {"target": "bogus"}, {"steps": 0}, {"replay_ratio": 1.5}, {"anchor_lambda": -0.1}, {"lr": 0.0}, {"seq_len": 8}, {"provenance": "some"}, {"prompt_loss_weight": 1.5}):
         with pytest.raises(ValueError):
             SleepConfig(**bad).validate()
 

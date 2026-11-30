@@ -17,6 +17,7 @@ import torch
 from torch import Tensor
 
 from plastic.config import ModelConfig
+from plastic.model.swiglu_memory import MlpChunkStats
 
 
 def _opt(t: Tensor | None, fn) -> Tensor | None:
@@ -53,7 +54,7 @@ class LayerState:
     M: Tensor | None = None
     conv_ssm: Tensor | None = None
     conv_mem: Tensor | None = None
-    chunk: ChunkStats | None = None
+    chunk: ChunkStats | MlpChunkStats | None = None
 
     def _map(self, fn) -> "LayerState":
         return LayerState(
@@ -96,11 +97,19 @@ class SessionState:
         layers = []
         for _ in range(cfg.n_layers):
             h = torch.zeros(batch, cfg.d_model, device=device, dtype=dtype)
-            S = torch.zeros(batch, cfg.n_heads, dh, dh, device=device, dtype=dtype)
-            M = torch.zeros_like(S) if cfg.rule == "chunk" else None
+            if cfg.memory == "mlp":
+                h_m = cfg.mem_hidden_mult * dh
+                S = torch.zeros(batch, cfg.n_heads, 3, h_m, dh, device=device, dtype=dtype)
+                M = torch.zeros_like(S)
+                chunk: ChunkStats | MlpChunkStats | None = MlpChunkStats.empty(
+                    batch, cfg.n_heads, h_m, dh, device, dtype
+                )
+            else:
+                S = torch.zeros(batch, cfg.n_heads, dh, dh, device=device, dtype=dtype)
+                M = torch.zeros_like(S) if cfg.rule == "chunk" else None
+                chunk = ChunkStats.zeros(batch, cfg.n_heads, dh, device, dtype) if cfg.rule == "chunk" else None
             conv_ssm = torch.zeros(batch, K - 1, cfg.d_model, device=device, dtype=dtype) if K > 1 else None
             conv_mem = torch.zeros(batch, K - 1, cfg.d_model, device=device, dtype=dtype) if K > 1 else None
-            chunk = ChunkStats.zeros(batch, cfg.n_heads, dh, device, dtype) if cfg.rule == "chunk" else None
             layers.append(LayerState(h, S, M, conv_ssm, conv_mem, chunk))
         return cls(layers=layers, pos=0)
 
@@ -130,11 +139,22 @@ class SessionState:
                 t = getattr(layer, name)
                 if t is not None:
                     out[f"layer{i}.{name}"] = t.detach().cpu()
-            if layer.chunk is not None:
+            if isinstance(layer.chunk, ChunkStats):
                 out[f"layer{i}.chunk.A"] = layer.chunk.A.detach().cpu()
                 out[f"layer{i}.chunk.Bv"] = layer.chunk.Bv.detach().cpu()
                 out[f"layer{i}.chunk.alpha_sum"] = layer.chunk.alpha_sum.detach().cpu()
                 out[f"layer{i}.chunk.count"] = int(layer.chunk.count)
+            elif isinstance(layer.chunk, MlpChunkStats):
+                out[f"layer{i}.mlp_chunk.k"] = layer.chunk.k.detach().cpu()
+                out[f"layer{i}.mlp_chunk.e"] = layer.chunk.e.detach().cpu()
+                out[f"layer{i}.mlp_chunk.h"] = layer.chunk.h.detach().cpu()
+                out[f"layer{i}.mlp_chunk.u1"] = layer.chunk.u1.detach().cpu()
+                out[f"layer{i}.mlp_chunk.u3"] = layer.chunk.u3.detach().cpu()
+                out[f"layer{i}.mlp_chunk.wg_dot"] = layer.chunk.wg_dot.detach().cpu()
+                out[f"layer{i}.mlp_chunk.eta"] = layer.chunk.eta.detach().cpu()
+                out[f"layer{i}.mlp_chunk.alpha"] = layer.chunk.alpha.detach().cpu()
+                out[f"layer{i}.mlp_chunk.mu"] = layer.chunk.mu.detach().cpu()
+                out[f"layer{i}.mlp_chunk.count"] = int(layer.chunk.count)
         return out
 
     @classmethod
@@ -149,13 +169,26 @@ class SessionState:
             for name in _OPTIONAL:
                 t = d.get(f"layer{i}.{name}")
                 extras[name] = None if t is None else t.clone()  # type: ignore[union-attr]
-            chunk = None
+            chunk: ChunkStats | MlpChunkStats | None = None
             if f"layer{i}.chunk.A" in d:
                 chunk = ChunkStats(
                     d[f"layer{i}.chunk.A"].clone(),  # type: ignore[union-attr]
                     d[f"layer{i}.chunk.Bv"].clone(),  # type: ignore[union-attr]
                     d[f"layer{i}.chunk.alpha_sum"].clone(),  # type: ignore[union-attr]
                     int(d.get(f"layer{i}.chunk.count", 0)),  # type: ignore[arg-type]
+                )
+            elif f"layer{i}.mlp_chunk.k" in d:
+                chunk = MlpChunkStats(
+                    k=d[f"layer{i}.mlp_chunk.k"].clone(),  # type: ignore[union-attr]
+                    e=d[f"layer{i}.mlp_chunk.e"].clone(),  # type: ignore[union-attr]
+                    h=d[f"layer{i}.mlp_chunk.h"].clone(),  # type: ignore[union-attr]
+                    u1=d[f"layer{i}.mlp_chunk.u1"].clone(),  # type: ignore[union-attr]
+                    u3=d[f"layer{i}.mlp_chunk.u3"].clone(),  # type: ignore[union-attr]
+                    wg_dot=d[f"layer{i}.mlp_chunk.wg_dot"].clone(),  # type: ignore[union-attr]
+                    eta=d[f"layer{i}.mlp_chunk.eta"].clone(),  # type: ignore[union-attr]
+                    alpha=d[f"layer{i}.mlp_chunk.alpha"].clone(),  # type: ignore[union-attr]
+                    mu=d[f"layer{i}.mlp_chunk.mu"].clone(),  # type: ignore[union-attr]
+                    count=int(d.get(f"layer{i}.mlp_chunk.count", 0)),  # type: ignore[arg-type]
                 )
             layers.append(LayerState(h.clone(), S.clone(), chunk=chunk, **extras))
             i += 1

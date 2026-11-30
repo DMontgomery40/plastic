@@ -1,13 +1,24 @@
-// What the user must know at a glance, derived from data the API already returns (no backend change):
+// What the user must know at a glance, derived from data the API already returns:
 //   1. is the model's memory safe to keep writing right now?   -> light + one sentence
 //   2. was the last chunk committed or refused, and why?       -> lastChunk + explainReason
-//   3. how close is it to the alarm and to the budget?         -> gauges
+//   3. how close is it to the alarm / wealth limit and budget? -> gauges
 //   4. what changed since the last chunk?                      -> lastTurn / budget charge
 //
 // Every function is pure so the wording is unit-tested. Nothing here invents a number: a quantity the
 // backend did not report stays null and the UI says "not reported", never 0.
 
-import { DECISION_LABEL, fmt, isFinite_, isIntervention, wouldKind } from './format';
+import {
+  DECISION_LABEL,
+  fmt,
+  isFinite_,
+  isIntervention,
+  signalEWealth,
+  signalWriteAuthority,
+  summaryEThreshold,
+  summaryEWealth,
+  summaryWriteAuthority,
+  wouldKind,
+} from './format';
 import { explainLock, explainReason } from './reasons';
 import type { RunnerSummary, SessionDetail, TransactionRecord } from './types';
 
@@ -22,6 +33,8 @@ export interface Gauge {
   /** Plain consequence of reaching the limit. */
   atLimit: string;
   level: 'ok' | 'watch' | 'over' | 'none';
+  /** Active direction for two-sided statistics ('up' | 'down' | null). */
+  direction?: 'up' | 'down' | null;
 }
 
 export interface LockInfo {
@@ -45,7 +58,9 @@ export interface SessionStatus {
   sentence: string;
   lock: LockInfo | null;
   cusum: Gauge;
+  wealth: Gauge | null;
   budget: Gauge;
+  writeAuthority: number | null;
   /** Chunks among the last `window` that the harness applied an intervention to. */
   recent: { window: number; intervened: number; refused: number; wouldIntervene: number };
 }
@@ -62,6 +77,13 @@ export const LIGHT_LABEL: Record<Light, string> = {
 export const LIGHT_GLYPH: Record<Light, string> = { empty: '○', ok: '●', watch: '▲', locked: '■', unguarded: '◇' };
 
 const WATCH_FRACTION = 0.6;
+
+export function cusumDirection(sHi: number | null | undefined, sLo: number | null | undefined): 'up' | 'down' | null {
+  const hi = isFinite_(sHi) ? sHi : 0;
+  const lo = isFinite_(sLo) ? sLo : 0;
+  if (hi <= 0 && lo <= 0) return null;
+  return hi >= lo ? 'up' : 'down';
+}
 
 export function lockInfo(summary: RunnerSummary, transactions: TransactionRecord[]): LockInfo | null {
   if (!summary.read_only) return null;
@@ -87,19 +109,40 @@ export function lockInfo(summary: RunnerSummary, transactions: TransactionRecord
 
 export function cusumGauge(summary: RunnerSummary, locked: boolean, statsEnabled = true): Gauge {
   const c = summary.cusum;
-  if (!statsEnabled) return { label: 'Update-size alarm', fraction: null, reading: 'off for this session', atLimit: 'Statistical checks are disabled.', level: 'none' };
-  if (!c || !isFinite_(c.h) || c.h <= 0) return { label: 'Update-size alarm', fraction: null, reading: 'not reported', atLimit: 'Learning freezes when the alarm fires.', level: 'none' };
-  const top = Math.max(isFinite_(c.s_hi) ? c.s_hi : 0, isFinite_(c.s_lo) ? c.s_lo : 0);
+  if (!statsEnabled) return { label: 'Update-size alarm', fraction: null, reading: 'off for this session', atLimit: 'Statistical checks are disabled.', level: 'none', direction: null };
+  if (!c || !isFinite_(c.h) || c.h <= 0) return { label: 'Update-size alarm', fraction: null, reading: 'not reported', atLimit: 'Learning freezes when the alarm fires.', level: 'none', direction: null };
+  const hi = isFinite_(c.s_hi) ? c.s_hi : 0;
+  const lo = isFinite_(c.s_lo) ? c.s_lo : 0;
+  const top = Math.max(hi, lo);
+  const dir = cusumDirection(hi, lo);
   const fraction = top / c.h;
   const alarms = c.alarms ?? 0;
-  // the statistic resets to zero when the alarm fires and is not updated while locked, so a locked session reads 0:
-  // say so rather than show a calm gauge
-  const reading = locked ? `reset after alarm · ${alarms} alarm${alarms === 1 ? '' : 's'} so far` : `${fmt(top, 2)} of ${fmt(c.h, 2)}${alarms > 0 ? ` · ${alarms} alarm${alarms === 1 ? '' : 's'} so far` : ''}`;
+  const dirTag = dir === 'up' ? ' ↑' : dir === 'down' ? ' ↓' : '';
+  const reading = locked
+    ? `reset after alarm · ${alarms} alarm${alarms === 1 ? '' : 's'} so far`
+    : `${fmt(top, 2)} of ${fmt(c.h, 2)}${dirTag}${alarms > 0 ? ` · ${alarms} alarm${alarms === 1 ? '' : 's'} so far` : ''}`;
   return {
     label: 'Update-size alarm',
     fraction: locked ? 1 : fraction,
     reading,
     atLimit: 'Learning freezes when the alarm fires.',
+    level: locked || fraction >= 1 ? 'over' : fraction >= WATCH_FRACTION ? 'watch' : 'ok',
+    direction: dir,
+  };
+}
+
+/** Anytime-valid safety wealth gauge (Harness v2); null when the backend does not report e_wealth. */
+export function wealthGauge(summary: RunnerSummary, transactions: TransactionRecord[], locked: boolean): Gauge | null {
+  const latest = transactions.length > 0 ? transactions[transactions.length - 1] : null;
+  const w = summaryEWealth(summary) ?? signalEWealth(latest?.signals);
+  if (w === null) return null;
+  const threshold = summaryEThreshold(summary) ?? (isFinite_(latest?.signals?.wealth_threshold) ? latest!.signals.wealth_threshold! : 100);
+  const fraction = threshold > 0 ? w / threshold : 0;
+  return {
+    label: 'Safety wealth',
+    fraction: locked ? Math.max(1, fraction) : fraction,
+    reading: `${fmt(w, 2)} of ${fmt(threshold, 2)}`,
+    atLimit: 'Learning freezes or damps when cumulative safety evidence crosses the limit.',
     level: locked || fraction >= 1 ? 'over' : fraction >= WATCH_FRACTION ? 'watch' : 'ok',
   };
 }
@@ -137,7 +180,8 @@ export function recentCounts(transactions: TransactionRecord[], window = 16) {
 
 function firstReason(tx: TransactionRecord): string {
   const reasons = tx.decision.reasons.filter((r) => r !== 'log_only');
-  const e = explainReason(reasons[0] ?? '');
+  const dir = tx.signals.cusum_direction ?? cusumDirection(tx.signals.cusum_s_hi, tx.signals.cusum_s_lo);
+  const e = explainReason(reasons[0] ?? '', { cusumDirection: dir });
   return e.sentence;
 }
 
@@ -146,14 +190,15 @@ export function sessionStatus(detail: SessionDetail | null, transactions: Transa
   if (!detail) return null;
   const summary = detail.summary;
   const sorted = transactions.slice().sort((a, b) => a.index - b.index);
-  // a chat turn usually ends in generated-text chunks that are never learned (read-only, nothing eligible): the state
-  // of the memory is judged by the last chunk the harness actually decided on
   const last = sorted.filter(wasJudged).slice(-1)[0] ?? null;
+  const newest = sorted[sorted.length - 1] ?? null;
   const lock = lockInfo(summary, sorted);
   const cusum = cusumGauge(summary, lock?.kind === 'cusum', detail.meta.harness.enable_stats !== false);
+  const wealth = wealthGauge(summary, sorted, lock?.kind === 'wealth');
   const budget = budgetGauge(summary, lock?.kind === 'budget');
+  const writeAuthority = summaryWriteAuthority(summary) ?? signalWriteAuthority(newest?.signals);
   const recent = recentCounts(sorted);
-  const base = { lock, cusum, budget, recent };
+  const base = { lock, cusum, wealth, budget, writeAuthority, recent };
 
   if (lock) {
     const since = lock.sinceChunk !== null ? `since chunk ${lock.sinceChunk}` : '';
@@ -182,8 +227,12 @@ export function sessionStatus(detail: SessionDetail | null, transactions: Transa
   if (last.decision.kind === 'scale' || last.decision.kind === 'project') {
     return { light: 'watch', label: LIGHT_LABEL.watch, sentence: `Last learning chunk was ${last.decision.kind === 'scale' ? 'committed at reduced strength' : 'committed with part of the update removed'}. ${firstReason(last)}`, ...base };
   }
+  if (wealth && wealth.level === 'watch') {
+    return { light: 'watch', label: LIGHT_LABEL.watch, sentence: `Cumulative safety evidence (wealth) is at ${Math.round((wealth.fraction ?? 0) * 100)}% of its limit.`, ...base };
+  }
   if (cusum.level === 'watch') {
-    return { light: 'watch', label: LIGHT_LABEL.watch, sentence: `Update sizes are trending up: the alarm reading is at ${Math.round((cusum.fraction ?? 0) * 100)}% of its limit. At the limit, learning freezes.`, ...base };
+    const dirWord = cusum.direction === 'down' ? 'down (suppressed updates)' : 'up (larger updates)';
+    return { light: 'watch', label: LIGHT_LABEL.watch, sentence: `Update sizes are trending ${dirWord}: the alarm reading is at ${Math.round((cusum.fraction ?? 0) * 100)}% of its limit. At the limit, learning freezes.`, ...base };
   }
   if (budget.level === 'watch') {
     return { light: 'watch', label: LIGHT_LABEL.watch, sentence: `${Math.round((budget.fraction ?? 0) * 100)}% of the session budget is used. At the cap the session locks.`, ...base };
@@ -212,12 +261,6 @@ export interface NormOutcome {
   sentence: string;
 }
 
-/**
- * Proposed = what the chunk wanted to write (measured before the decision). Accepted = what the committed state
- * actually moved by (measured after). A scale decision asks for a fraction but memory decay is applied unchanged,
- * so the kept share differs from the request (measured median 0.358 for a 0.25 request, and 4x LARGER in one
- * synthetic case): always show the measured accepted share, never the requested scale alone.
- */
 export function normOutcome(tx: TransactionRecord): NormOutcome {
   const proposed = isFinite_(tx.signals?.delta_norm) ? tx.signals.delta_norm : null;
   const accepted = isFinite_(tx.accepted?.delta_norm) ? tx.accepted.delta_norm : null;

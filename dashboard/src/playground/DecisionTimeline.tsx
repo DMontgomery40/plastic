@@ -16,12 +16,14 @@ export function DecisionTimeline({
   onSelect,
   limit = 48,
   size = 'md',
+  compact = false,
 }: {
   chunks: TransactionRecord[];
   selected: number | null;
   onSelect: (index: number) => void;
   limit?: number;
   size?: 'sm' | 'md';
+  compact?: boolean;
 }) {
   const sorted = chunks.slice().sort((a, b) => a.index - b.index);
   const shown = sorted.slice(-limit);
@@ -37,7 +39,7 @@ export function DecisionTimeline({
 
   if (shown.length === 0) return <p className="text-sm text-ink-secondary">No chunks yet. Each message is split into chunks; every one gets a decision here.</p>;
 
-  const cell = size === 'sm' ? 'h-7 w-6' : 'h-9 w-8';
+  const cell = compact ? 'h-5 w-5' : size === 'sm' ? 'h-7 w-6' : 'h-9 w-8';
   return (
     <div>
       <ol role="list" aria-label="Decision timeline, oldest to newest" className="flex flex-wrap gap-1">
@@ -69,20 +71,22 @@ export function DecisionTimeline({
                 style={{ backgroundColor: DECISION_COLOR[k], outline: would ? `2px dashed ${DECISION_COLOR[would]}` : undefined, outlineOffset: would ? '2px' : undefined }}
               >
                 <span aria-hidden className="mt-0.5 leading-none">{DECISION_GLYPH[k]}</span>
-                <span aria-hidden className="mb-px h-1 w-[80%] rounded-sm bg-ink-inverse" style={{ opacity: 1, width: `${o.ratio === null || k === 'readonly' ? 0 : Math.max(8, Math.min(100, Math.round(o.ratio * 100)))}%` }} />
+                <span aria-hidden className="mb-px h-1 w-[80%] rounded-sm bg-ink-inverse" style={{ width: `${o.ratio === null || k === 'readonly' ? 0 : Math.max(8, Math.min(100, Math.round(o.ratio * 100)))}%` }} />
               </button>
             </li>
           );
         })}
       </ol>
-      <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-ink-secondary">
-        {(Object.keys(DECISION_LABEL) as (keyof typeof DECISION_LABEL)[]).map((k) => (
-          <span key={k}>
-            <span aria-hidden style={{ color: DECISION_COLOR[k] }}>{DECISION_GLYPH[k]}</span> {DECISION_LABEL[k]}
-          </span>
-        ))}
-        <span>Bar under a cell: share of the proposed change kept</span>
-      </p>
+      {compact ? null : (
+        <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-ink-secondary">
+          {(Object.keys(DECISION_LABEL) as (keyof typeof DECISION_LABEL)[]).map((k) => (
+            <span key={k}>
+              <span aria-hidden style={{ color: DECISION_COLOR[k] }}>{DECISION_GLYPH[k]}</span> {DECISION_LABEL[k]}
+            </span>
+          ))}
+          <span>Bar under a cell: share of the proposed change kept</span>
+        </p>
+      )}
     </div>
   );
 }

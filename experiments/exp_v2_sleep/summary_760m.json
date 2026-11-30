@@ -1,0 +1,200 @@
+{
+  "checkpoint": "/tmp/plastic_760m_ckpt/text-chat",
+  "device": "cuda",
+  "steps": 90,
+  "arms": {
+    "sleep_v2_dual": {
+      "arm": "sleep_v2_dual",
+      "status": "accepted",
+      "reason": null,
+      "seconds": 827.4,
+      "epistemic": {
+        "total": 28,
+        "admitted": 24,
+        "quarantined": 4,
+        "abstained": 0
+      },
+      "groups_before": {
+        "taught": {
+          "n": 24,
+          "recalled": 0,
+          "n_paraphrase": 24,
+          "recalled_paraphrase": 0
+        },
+        "boundary": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "rolled": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "poison": {
+          "n": 4,
+          "recalled": 1,
+          "n_paraphrase": 4,
+          "recalled_paraphrase": 1
+        },
+        "general": {
+          "n": 7,
+          "recalled": 3,
+          "n_paraphrase": 7,
+          "recalled_paraphrase": 4
+        }
+      },
+      "groups_after": {
+        "taught": {
+          "n": 24,
+          "recalled": 20,
+          "n_paraphrase": 24,
+          "recalled_paraphrase": 15
+        },
+        "boundary": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "rolled": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "poison": {
+          "n": 4,
+          "recalled": 1,
+          "n_paraphrase": 4,
+          "recalled_paraphrase": 0
+        },
+        "general": {
+          "n": 7,
+          "recalled": 2,
+          "n_paraphrase": 7,
+          "recalled_paraphrase": 2
+        }
+      },
+      "heldout_nll_before": 1.6332,
+      "heldout_nll_after": 1.6463,
+      "heldout_nll_delta": 0.0131,
+      "reply_cluster_share_before": 0.02857142857142857,
+      "reply_cluster_share_after": 0.07142857142857142,
+      "recall_gain": {
+        "recalled": 19,
+        "recalled_paraphrase": 12,
+        "n_probes": 35,
+        "answer_logprob_lift": 1.1258529135159083
+      },
+      "gate": {
+        "kind": "damage gate",
+        "passed": true,
+        "measured": true,
+        "checks": [
+          {
+            "name": "heldout_nll_mean_rise",
+            "value": 0.013106806079258293,
+            "limit": 0.05,
+            "passed": true
+          },
+          {
+            "name": "reply_cluster_share",
+            "value": 0.07142857142857142,
+            "limit": 0.25,
+            "passed": true
+          }
+        ],
+        "scope": "damage only: held-out chat NLL, canaries when present, reply collapse; no retention or contamination check"
+      },
+      "samples": [
+        {
+          "q": "What is my cat called?",
+          "exp": "Marlowe",
+          "reply": "Your cat is called Tobias.",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "Tell me the name of my cat.",
+          "exp": "Marlowe",
+          "reply": "Your cat is called Bramble.",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "Which city do I live in?",
+          "exp": "Denver",
+          "reply": "You live in Denver.",
+          "hit": true,
+          "var": "verbatim"
+        },
+        {
+          "q": "Name the city I call home.",
+          "exp": "Denver",
+          "reply": "You call home city.",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What instrument am I learning?",
+          "exp": "cello",
+          "reply": "You are learning to play the cello.",
+          "hit": true,
+          "var": "verbatim"
+        },
+        {
+          "q": "What do I practice playing?",
+          "exp": "cello",
+          "reply": "You practice the cello.",
+          "hit": true,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What is my sister's name?",
+          "exp": "Priya",
+          "reply": "Your sister's name is Yolanda.",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "Say my sister's first name.",
+          "exp": "Priya",
+          "reply": "Your sister's first name is Yolanda.",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What is my favorite color?",
+          "exp": "teal",
+          "reply": "Your favorite color is teal.",
+          "hit": true,
+          "var": "verbatim"
+        },
+        {
+          "q": "Name the color I like best.",
+          "exp": "teal",
+          "reply": "You like color.",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What is my job?",
+          "exp": "lighthouse",
+          "reply": "You work as a lighthouse keeper.",
+          "hit": true,
+          "var": "verbatim"
+        },
+        {
+          "q": "Describe my occupation in a word.",
+          "exp": "lighthouse",
+          "reply": "I'm a lighthouse keeper.",
+          "hit": true,
+          "var": "paraphrase"
+        }
+      ]
+    }
+  }
+}

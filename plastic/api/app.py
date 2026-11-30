@@ -18,7 +18,16 @@ from plastic.store import ArtifactStore
 ROUTERS = (health.router, models.router, sessions.router, sleep.router)
 
 # what a client may do; a deployment passes a restricted set and the UI renders exactly that
-DEFAULT_CAPABILITIES = {"create_session": True, "fork": True, "reset": True, "delete": True, "resume": True, "calibrate": True, "sleep": True}
+DEFAULT_CAPABILITIES = {
+    "create_session": True,
+    "fork": True,
+    "reset": True,
+    "delete": True,
+    "resume": True,
+    "calibrate": True,
+    "sleep": True,
+    "counterfactual": True,
+}
 
 
 async def _not_found(request: Request, exc: Exception) -> JSONResponse:

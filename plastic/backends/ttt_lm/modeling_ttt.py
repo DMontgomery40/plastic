@@ -387,15 +387,25 @@ class RotaryEmbedding(nn.Module):
 
 
 
-def _cached_causal_conv(conv: nn.Conv1d, x: torch.Tensor, states: dict, layer_idx: int) -> torch.Tensor:
+def _write_conv_state(states: dict, layer_idx: int, new_state: torch.Tensor, *, in_place: bool) -> None:
+    """Update a cached conv state either in-place (inference) or out-of-place (autograd / no_update)."""
+    if in_place:
+        states[layer_idx].copy_(new_state)
+    else:
+        states[layer_idx] = new_state.to(states[layer_idx].dtype)
+
+
+def _cached_causal_conv(conv: nn.Conv1d, x: torch.Tensor, states: dict, layer_idx: int, *, in_place: bool = True) -> torch.Tensor:
     """plastic: a cached depthwise causal conv for ANY number of new tokens (upstream's cached path handled
     one token at a time). ``states[layer_idx]`` holds the last K inputs (most recent last), as upstream
-    stores them; for L == 1 this reproduces upstream's roll-and-sum exactly."""
+    stores them; for L == 1 this reproduces upstream's roll-and-sum exactly. When ``in_place`` is False
+    (e.g. inside ``fast_weight_grad``), rebinds ``states[layer_idx]`` out-of-place so autograd never
+    sees an in-place mutation of a tensor needed for backward."""
     K = conv.weight.shape[-1]
     L = x.shape[-1]
     inp = torch.cat([states[layer_idx].to(x.dtype), x], dim=-1)  # [B, C, K+L]
     out = conv(inp)[..., K:K + L]
-    states[layer_idx].copy_(inp[..., -K:])
+    _write_conv_state(states, layer_idx, inp[..., -K:], in_place=in_place)
     return out
 
 
@@ -420,31 +430,41 @@ class Conv(nn.Module):
         hidden_states = self.norm(hidden_states)
         # [B, C, L]
         hidden_states = hidden_states.transpose(1, 2)
+        in_place = (not torch.is_grad_enabled()) and (not getattr(cache_params, "no_update", False))
 
-        if causal_conv1d_fn is None:
+        if causal_conv1d_fn is None or (cache_params is not None and not in_place):
             if cache_params is not None:
                 if cache_params.seqlen_offset > 0:
-                    hidden_states = _cached_causal_conv(self.conv, hidden_states, cache_params.conv_states_dic["pre_conv"], self.layer_idx)
+                    hidden_states = _cached_causal_conv(
+                        self.conv, hidden_states, cache_params.conv_states_dic["pre_conv"], self.layer_idx, in_place=in_place
+                    )
                 else:
                     conv_state = nn.functional.pad(
                         hidden_states,
                         (self.config.conv_kernel - hidden_states.shape[-1], 0),
                     )
-                    cache_params.conv_states_dic["pre_conv"][self.layer_idx].copy_(conv_state)
+                    _write_conv_state(cache_params.conv_states_dic["pre_conv"], self.layer_idx, conv_state, in_place=in_place)
                     hidden_states = self.conv(hidden_states)[..., :seq_len]
             else:
                 hidden_states = self.conv(hidden_states)[..., :seq_len]
         else:
             conv_weights = self.conv.weight.view(self.conv.weight.size(0), self.conv.weight.size(2))
             if cache_params is not None and cache_params.seqlen_offset > 0:
-                hidden_states = causal_conv1d_update(
-                    hidden_states.squeeze(-1),
-                    cache_params.conv_states_dic["pre_conv"][self.layer_idx],
-                    conv_weights,
-                    self.conv.bias,
-                    None,
-                )
-                hidden_states = hidden_states.unsqueeze(-1)
+                if seq_len == 1:
+                    hidden_states = causal_conv1d_update(
+                        hidden_states.squeeze(-1),
+                        cache_params.conv_states_dic["pre_conv"][self.layer_idx],
+                        conv_weights,
+                        self.conv.bias,
+                        None,
+                    )
+                    hidden_states = hidden_states.unsqueeze(-1)
+                else:
+                    K = self.config.conv_kernel
+                    state = cache_params.conv_states_dic["pre_conv"][self.layer_idx]
+                    inp = torch.cat([state.to(hidden_states.dtype), hidden_states], dim=-1)
+                    hidden_states = causal_conv1d_fn(inp, conv_weights, self.conv.bias, activation=None)[..., K:K + seq_len]
+                    state.copy_(inp[..., -K:])
             else:
                 if cache_params is not None:
                     conv_states = nn.functional.pad(
@@ -466,7 +486,7 @@ class Conv(nn.Module):
 
 
 def scan(f, init, xs, out, checkpoint_group=0):
-    """Minic jax.lax.scan function."""
+    """Mimic jax.lax.scan function."""
     carry = init
     if isinstance(xs, dict):
         num_items = len(next(iter(xs.values())))
@@ -474,23 +494,27 @@ def scan(f, init, xs, out, checkpoint_group=0):
         num_items = len(xs[0])
 
     def scan_fn(carry, i_start, i_end):
+        ys = []
         for i in range(i_start, i_end):
             if isinstance(xs, dict):
                 x = {key: tensor[i] for key, tensor in xs.items()}
             else:
                 x = [x[i] for x in xs]
             carry, y = f(carry, x)
-            out[i] = y
-        return carry
+            ys.append(y)
+        return carry, torch.stack(ys, dim=0) if ys else out[:0]
 
-    if checkpoint_group > 0:
-        ckpt_every_n = num_items // checkpoint_group
+    if checkpoint_group > 0 and num_items > 1:
+        ckpt_every_n = max(1, num_items // checkpoint_group)
+        chunks = []
         for k in range(0, num_items, ckpt_every_n):
-            carry = torch.utils.checkpoint.checkpoint(
+            carry, y_chunk = torch.utils.checkpoint.checkpoint(
                 scan_fn, carry, k, min(k + ckpt_every_n, num_items), use_reentrant=False
             )
+            chunks.append(y_chunk)
+        out = torch.cat(chunks, dim=0) if chunks else out
     else:
-        carry = scan_fn(carry, 0, num_items)
+        carry, out = scan_fn(carry, 0, num_items)
 
     return carry, out
 
@@ -742,17 +766,22 @@ class TTTBase(nn.Module):
             xq, XV = self.q_proj(hidden_states), self.v_proj(hidden_states)
             seq_len = xq.shape[1]
             xq = xq.transpose(1, 2)
-            if causal_conv1d_fn is None:
+            in_place = (not torch.is_grad_enabled()) and (not getattr(cache_params, "no_update", False))
+            if causal_conv1d_fn is None or (cache_params is not None and not in_place):
                 if cache_params is not None:
                     if cache_params.seqlen_offset > 0:
-                        XQ = _cached_causal_conv(self.conv_q, xq, cache_params.conv_states_dic["ttt_conv_q"], self.layer_idx)
-                        XK = _cached_causal_conv(self.conv_k, xq, cache_params.conv_states_dic["ttt_conv_k"], self.layer_idx)
+                        XQ = _cached_causal_conv(
+                            self.conv_q, xq, cache_params.conv_states_dic["ttt_conv_q"], self.layer_idx, in_place=in_place
+                        )
+                        XK = _cached_causal_conv(
+                            self.conv_k, xq, cache_params.conv_states_dic["ttt_conv_k"], self.layer_idx, in_place=in_place
+                        )
                     else:
                         conv_q_state = nn.functional.pad(xq, (self.config.conv_kernel - xq.shape[-1], 0))
-                        cache_params.conv_states_dic["ttt_conv_q"][self.layer_idx].copy_(conv_q_state)
+                        _write_conv_state(cache_params.conv_states_dic["ttt_conv_q"], self.layer_idx, conv_q_state, in_place=in_place)
                         XQ = self.conv_q(xq)[..., :seq_len]
                         conv_k_state = nn.functional.pad(xq, (self.config.conv_kernel - xq.shape[-1], 0))
-                        cache_params.conv_states_dic["ttt_conv_k"][self.layer_idx].copy_(conv_k_state)
+                        _write_conv_state(cache_params.conv_states_dic["ttt_conv_k"], self.layer_idx, conv_k_state, in_place=in_place)
                         XK = self.conv_k(xq)[..., :seq_len]
                 else:
                     XQ = self.conv_q(xq)[..., :seq_len]
@@ -761,22 +790,34 @@ class TTTBase(nn.Module):
                 conv_q_weights = self.conv_q.weight.view(self.conv_q.weight.size(0), self.conv_q.weight.size(2))
                 conv_k_weights = self.conv_k.weight.view(self.conv_k.weight.size(0), self.conv_k.weight.size(2))
                 if cache_params is not None and cache_params.seqlen_offset > 0:
-                    XQ = causal_conv1d_update(
-                        xq.squeeze(-1),
-                        cache_params.conv_states_dic["ttt_conv_q"][self.layer_idx],
-                        conv_q_weights,
-                        self.conv_q.bias,
-                        None,
-                    )
-                    XQ = XQ.unsqueeze(-1)
-                    XK = causal_conv1d_update(
-                        xq.squeeze(-1),
-                        cache_params.conv_states_dic["ttt_conv_k"][self.layer_idx],
-                        conv_k_weights,
-                        self.conv_k.bias,
-                        None,
-                    )
-                    XK = XK.unsqueeze(-1)
+                    if seq_len == 1:
+                        XQ = causal_conv1d_update(
+                            xq.squeeze(-1),
+                            cache_params.conv_states_dic["ttt_conv_q"][self.layer_idx],
+                            conv_q_weights,
+                            self.conv_q.bias,
+                            None,
+                        )
+                        XQ = XQ.unsqueeze(-1)
+                        XK = causal_conv1d_update(
+                            xq.squeeze(-1),
+                            cache_params.conv_states_dic["ttt_conv_k"][self.layer_idx],
+                            conv_k_weights,
+                            self.conv_k.bias,
+                            None,
+                        )
+                        XK = XK.unsqueeze(-1)
+                    else:
+                        K = self.config.conv_kernel
+                        state_q = cache_params.conv_states_dic["ttt_conv_q"][self.layer_idx]
+                        inp_q = torch.cat([state_q.to(xq.dtype), xq], dim=-1)
+                        XQ = causal_conv1d_fn(inp_q, conv_q_weights, self.conv_q.bias, activation=None)[..., K:K + seq_len]
+                        state_q.copy_(inp_q[..., -K:])
+
+                        state_k = cache_params.conv_states_dic["ttt_conv_k"][self.layer_idx]
+                        inp_k = torch.cat([state_k.to(xq.dtype), xq], dim=-1)
+                        XK = causal_conv1d_fn(inp_k, conv_k_weights, self.conv_k.bias, activation=None)[..., K:K + seq_len]
+                        state_k.copy_(inp_k[..., -K:])
                 else:
                     if cache_params is not None:
                         conv_q_states = nn.functional.pad(xq, (self.config.conv_kernel - xq.shape[-1], 0))
@@ -1104,7 +1145,7 @@ class TTTLinear(TTTBase):
             init_params_dict,
             inputs,
             XQW_batch,
-            self.config.scan_checkpoint_group_size if self.training else 0,
+            self.config.scan_checkpoint_group_size if ((self.training or torch.is_grad_enabled()) and cache_params is None) else 0,
         )
 
         # [B, num_heads, L, C]
@@ -1322,7 +1363,7 @@ class TTTMLP(TTTBase):
             init_params_dict,
             inputs,
             XQW_batch,
-            self.config.scan_checkpoint_group_size if self.training else 0,
+            self.config.scan_checkpoint_group_size if ((self.training or torch.is_grad_enabled()) and cache_params is None) else 0,
         )
 
         # [B, num_heads, L, C]

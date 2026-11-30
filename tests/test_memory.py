@@ -94,6 +94,14 @@ def test_chunk_rule_beta_scale_caps_orthogonalized_write(device):
     assert torch.allclose(S2, alpha_chunk[..., None, None] * S1, atol=1e-6)
 
 
-def test_mlp_memory_not_available_yet():
-    with pytest.raises(NotImplementedError):
-        FastWeightMemory(ModelConfig(rule="chunk", memory="mlp"))
+def test_mlp_memory_is_available(device):
+    cfg = ModelConfig(d_model=32, n_heads=2, chunk=8, rule="chunk", memory="mlp")
+    mem = FastWeightMemory(cfg).to(device)
+    u = torch.randn(1, 20, 32, device=device)
+    st = SessionState.zeros(cfg, batch=1, device=device).layers[0]
+    m, S, M, c, sig = mem(u, st.S, st.M, mode="chunk", chunk0=st.chunk)
+    assert m.shape == (1, 20, 32)
+    assert S.shape == (1, 2, 3, cfg.mem_hidden_mult * cfg.head_dim, cfg.head_dim)
+    assert M is not None and M.shape == S.shape
+    assert c is not None and c.count == 20 % 8
+    assert sig.err.shape == (1, 2, 20)

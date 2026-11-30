@@ -3,6 +3,7 @@
 // The harness (plastic/harness/policy.py, transaction.py) writes reasons such as
 //   canary_coherence(delta=+0.1234>0.0500)   chunk_loss(5.2>4.9)   surprise_mean_z(6.31>=6.0)   cusum_alarm
 //   budget_session(1.2>=1.2)                 budget_retry(scale=0.25,delta=0.04)   final_candidate:canary_poison(...)
+//   e_wealth_alarm(...)                      safety_quadratic(...)                 write_authority(...)
 // The raw string stays available (the drawer shows it under "raw"); this module only adds a readable
 // headline and, where the string carries them, the measured value and the limit.
 
@@ -16,7 +17,11 @@ export interface ReasonInfo {
   /** Observational mode: the policy would have acted, nothing was blocked. */
   would: boolean;
   /** Family used to group and to pick the consequence copy. */
-  kind: 'cusum' | 'budget' | 'canary' | 'statistic' | 'projection' | 'state' | 'mode' | 'other';
+  kind: 'cusum' | 'wealth' | 'budget' | 'canary' | 'statistic' | 'projection' | 'state' | 'mode' | 'other';
+}
+
+export interface ReasonContext {
+  cusumDirection?: 'up' | 'down' | null;
 }
 
 const SIGNAL_NAME: Record<string, string> = {
@@ -41,7 +46,7 @@ function parse(raw: string): { name: string; args: string } {
   return { name: m?.[1] ?? raw, args: m?.[2] ?? '' };
 }
 
-export function explainReason(rawIn: string): ReasonInfo {
+export function explainReason(rawIn: string, ctx?: ReasonContext): ReasonInfo {
   let raw = rawIn;
   let would = false;
   const w = /^would_(rollback|scale|project):(.*)$/.exec(raw);
@@ -54,8 +59,49 @@ export function explainReason(rawIn: string): ReasonInfo {
   const make = (kind: ReasonInfo['kind'], title: string, sentence: string): ReasonInfo => ({ raw: rawIn, title, sentence: sentence + afterChange, would, kind });
 
   if (name === 'cusum_alarm') {
-    return make('cusum', 'Update-size alarm (CUSUM)', 'Update sizes have drifted upward across several chunks and crossed the alarm limit.');
+    const dir = args.includes('down') || args.includes('lo')
+      ? 'down'
+      : args.includes('up') || args.includes('hi')
+        ? 'up'
+        : ctx?.cusumDirection ?? null;
+    if (dir === 'up') {
+      return make('cusum', 'Update-size alarm (CUSUM)', 'Update sizes drifted upward (larger updates) across several chunks and crossed the alarm limit.');
+    }
+    if (dir === 'down') {
+      return make('cusum', 'Update-size alarm (CUSUM)', 'Update sizes drifted downward (suppressed updates) across several chunks and crossed the alarm limit.');
+    }
+    return make('cusum', 'Update-size alarm (CUSUM)', 'Update sizes drifted persistently across several chunks and crossed the two-sided alarm limit.');
   }
+
+  if (name === 'e_wealth_alarm' || name === 'wealth_alarm' || name === 'e_process_alarm') {
+    const m = /^([\d.eE+-]+)>=?([\d.eE+-]+)/.exec(args);
+    return make(
+      'wealth',
+      'Anytime-valid safety wealth alarm',
+      m
+        ? `Cumulative safety evidence (wealth ${num(m[1])}) rose past the rejection limit ${num(m[2])}.`
+        : 'Cumulative safety evidence (wealth) rose past the anytime-valid rejection limit.',
+    );
+  }
+  if (name === 'write_authority' || name === 'risk_damping' || name === 'cpc_scale') {
+    const m = /([\d.eE+-]+)/.exec(args);
+    return make(
+      'wealth',
+      'Smooth write authority damping',
+      m ? `Write authority was smoothly damped to ${num(m[1])} based on current safety risk.` : 'Write authority was smoothly damped based on current safety risk.',
+    );
+  }
+  if (name === 'safety_quadratic' || name === 'fisher_safe_quad' || name === 'safe_anchor') {
+    const m = /^([\d.eE+-]+)>([\d.eE+-]+)/.exec(args);
+    return make(
+      'projection',
+      'Safe-anchor trust region',
+      m
+        ? `Quadratic safety intrusion reached ${num(m[1])} (limit ${num(m[2])}); the update was constrained to the safe trust region.`
+        : 'The proposed update exceeded the safe-anchor quadratic trust region.',
+    );
+  }
+
   if (name === 'session_read_only') return make('state', 'Session is read-only', 'The session is locked, so this chunk was read without learning.');
   if (name === 'learning_ineligible') return make('state', 'Nothing eligible to learn', 'No token in this chunk was allowed to write to memory, so nothing was proposed.');
   if (name === 'log_only') return make('mode', 'Observational mode', 'The guard records what it would do but never blocks an update.');
@@ -89,7 +135,7 @@ export function explainReason(rawIn: string): ReasonInfo {
   }
 
   // budgets
-  if (name === 'budget_session') {
+  if (name === 'budget_session' || name === 'budget_path') {
     const m = /^([\d.eE+-]+)>=([\d.eE+-]+)/.exec(args);
     return make('budget', 'Session budget spent', m ? `The session has used ${num(m[1])} of its ${num(m[2])} budget, so learning stopped.` : 'The session budget is spent, so learning stopped.');
   }
@@ -125,9 +171,13 @@ export function explainReason(rawIn: string): ReasonInfo {
 export function explainLock(reason: string | null | undefined): { title: string; sentence: string; kind: ReasonInfo['kind'] } {
   if (!reason) return { title: 'Locked', sentence: 'The session was set to read-only.', kind: 'state' };
   if (reason === 'cusum_alarm') {
-    return { title: 'Update-size alarm', sentence: 'The update-size alarm (CUSUM) fired.', kind: 'cusum' };
+    return { title: 'Update-size alarm', sentence: 'The two-sided update-size alarm (CUSUM) fired.', kind: 'cusum' };
   }
-  if (reason.startsWith('budget_session')) {
+  if (reason.startsWith('e_wealth') || reason.startsWith('wealth_alarm')) {
+    const e = explainReason(reason);
+    return { title: 'Safety wealth alarm', sentence: e.sentence, kind: 'wealth' };
+  }
+  if (reason.startsWith('budget_session') || reason.startsWith('budget_path')) {
     const e = explainReason(reason);
     return { title: 'Budget spent', sentence: e.sentence, kind: 'budget' };
   }

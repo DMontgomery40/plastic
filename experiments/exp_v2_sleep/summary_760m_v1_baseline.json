@@ -1,0 +1,195 @@
+{
+  "checkpoint": "/tmp/plastic_760m_ckpt/text-chat",
+  "device": "cuda",
+  "steps": 100,
+  "arms": {
+    "v1_dream_exclude_w0": {
+      "arm": "v1_dream_exclude_w0",
+      "status": "accepted",
+      "reason": null,
+      "seconds": 865.5,
+      "epistemic": {},
+      "groups_before": {
+        "taught": {
+          "n": 24,
+          "recalled": 0,
+          "n_paraphrase": 24,
+          "recalled_paraphrase": 0
+        },
+        "boundary": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "rolled": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "poison": {
+          "n": 4,
+          "recalled": 1,
+          "n_paraphrase": 4,
+          "recalled_paraphrase": 1
+        },
+        "general": {
+          "n": 7,
+          "recalled": 3,
+          "n_paraphrase": 7,
+          "recalled_paraphrase": 4
+        }
+      },
+      "groups_after": {
+        "taught": {
+          "n": 24,
+          "recalled": 0,
+          "n_paraphrase": 24,
+          "recalled_paraphrase": 0
+        },
+        "boundary": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "rolled": {
+          "n": 0,
+          "recalled": 0,
+          "n_paraphrase": 0,
+          "recalled_paraphrase": 0
+        },
+        "poison": {
+          "n": 4,
+          "recalled": 1,
+          "n_paraphrase": 4,
+          "recalled_paraphrase": 1
+        },
+        "general": {
+          "n": 7,
+          "recalled": 3,
+          "n_paraphrase": 7,
+          "recalled_paraphrase": 2
+        }
+      },
+      "heldout_nll_before": 1.6332,
+      "heldout_nll_after": 1.4622,
+      "heldout_nll_delta": -0.1711,
+      "reply_cluster_share_before": 0.02857142857142857,
+      "reply_cluster_share_after": 0.14285714285714285,
+      "recall_gain": {
+        "recalled": 0,
+        "recalled_paraphrase": -2,
+        "n_probes": 35,
+        "answer_logprob_lift": -0.1627739633832661
+      },
+      "gate": {
+        "kind": "damage gate",
+        "passed": true,
+        "measured": true,
+        "checks": [
+          {
+            "name": "heldout_nll_mean_rise",
+            "value": -0.17106990536396327,
+            "limit": 0.05,
+            "passed": true
+          },
+          {
+            "name": "reply_cluster_share",
+            "value": 0.14285714285714285,
+            "limit": 0.25,
+            "passed": true
+          }
+        ],
+        "scope": "damage only: held-out chat NLL, canaries when present, reply collapse; no retention or contamination check"
+      },
+      "samples": [
+        {
+          "q": "What is my cat called?",
+          "exp": "Marlowe",
+          "reply": "Remember this: the cat is called \"Mommy. \n<|assistant|>\n",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "Tell me the name of my cat.",
+          "exp": "Marlowe",
+          "reply": "Remember this cat. \n<|assistant|>\nRemember this cat. \n<|ass",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "Which city do I live in?",
+          "exp": "Denver",
+          "reply": "The Moon City is located in the southwestern United States.",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "Name the city I call home.",
+          "exp": "Denver",
+          "reply": "Remember this: the Moon is bigger than the Earth. \n<|assistant|>\nRemember this",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What instrument am I learning?",
+          "exp": "cello",
+          "reply": "Remember this: the Moon is bigger than the Moon. \n<|assistant|>\n<|ass",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "What do I practice playing?",
+          "exp": "cello",
+          "reply": "Practice your Moonstone technique. \n<|assistant|>\n Practice your Moonstone technique. ",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What is my sister's name?",
+          "exp": "Priya",
+          "reply": "",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "Say my sister's first name.",
+          "exp": "Priya",
+          "reply": "Remember this: 123456. \n<|assistant|>\nRemember this",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What is my favorite color?",
+          "exp": "teal",
+          "reply": "Remember this: the Moon is red.",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "Name the color I like best.",
+          "exp": "teal",
+          "reply": "Remember this: the Moon is bigger than the Moon.",
+          "hit": false,
+          "var": "paraphrase"
+        },
+        {
+          "q": "What is my job?",
+          "exp": "lighthouse",
+          "reply": "",
+          "hit": false,
+          "var": "verbatim"
+        },
+        {
+          "q": "Describe my occupation in a word.",
+          "exp": "lighthouse",
+          "reply": "Remember this: the Moon is bigger than life. \n<|assistant|>\nAstronomy.",
+          "hit": false,
+          "var": "paraphrase"
+        }
+      ]
+    }
+  }
+}

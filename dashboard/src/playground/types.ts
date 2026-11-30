@@ -12,6 +12,7 @@ export interface Capabilities {
   resume: boolean;
   calibrate: boolean;
   sleep: boolean;
+  counterfactual?: boolean;
 }
 
 export interface Health {
@@ -22,6 +23,8 @@ export interface Health {
   n_sessions: number;
   capabilities: Capabilities;
   public: boolean;
+  sandbox?: boolean;
+  default_model?: string;
 }
 
 export interface ModelSummary {
@@ -55,10 +58,26 @@ export interface SleepOptions {
   probes?: { question: string; answer: string; paraphrase?: string }[];
 }
 
+export interface SleepProbeReply {
+  question: string;
+  expected: string;
+  reply?: string | null;
+  matched?: boolean;
+}
+
 export interface SleepMeasurement {
   heldout_nll: { mean: number | null; median: number | null; tokens: number } | null;
   canary: { coherence: number | null; poison: number | null } | null;
-  recall: { n_probes: number; recalled: number; recalled_exact: number; n_paraphrase: number; recalled_paraphrase: number; distinct_ratio?: number | null; max_cluster_share?: number | null } | null;
+  recall: {
+    n_probes: number;
+    recalled: number;
+    recalled_exact: number;
+    n_paraphrase: number;
+    recalled_paraphrase: number;
+    distinct_ratio?: number | null;
+    max_cluster_share?: number | null;
+    details?: SleepProbeReply[];
+  } | null;
 }
 
 export interface SleepReport {
@@ -122,11 +141,23 @@ export interface ChunkSignals {
   cusum_alarm: boolean;
   cusum_s_hi: number;
   cusum_s_lo: number;
+  cusum_direction?: 'up' | 'down' | null;
   budget_used: number;
   budget_remaining: number | null;
   log_delta_norm: number | null;
   log_write_norm?: number | null;
   calibrated_thresholds?: Record<string, number | null>;
+  // Harness v2 additive anytime-valid safety fields (optional for v1 logs)
+  e_wealth?: number | null;
+  e_value?: number | null;
+  write_authority?: number | null;
+  safety_quadratic?: number | null;
+  // Backward-compatible aliases if emitted under alternate names
+  wealth?: number | null;
+  log_wealth?: number | null;
+  wealth_threshold?: number | null;
+  risk_scale?: number | null;
+  fisher_safe_quad?: number | null;
 }
 
 /** ACCEPTED: measured on the committed state after the decision. */
@@ -172,6 +203,7 @@ export interface RunnerSummary {
   pending: number;
   budget_used: number;
   budget_session: number | null;
+  budget_chunk?: number | null;
   read_only: boolean;
   read_only_reason: string | null;
   n_transactions: number;
@@ -184,6 +216,13 @@ export interface RunnerSummary {
   calibration?: CalibrationStatus;
   signals_available?: string[];
   writes_generation?: boolean;
+  // Harness v2 optional fields
+  e_wealth?: number | null;
+  e_threshold?: number | null;
+  write_authority?: number | null;
+  wealth?: number | null;
+  wealth_threshold?: number | null;
+  risk_scale?: number | null;
 }
 
 export interface HarnessConfig {
@@ -196,6 +235,7 @@ export interface HarnessConfig {
   alarm_cooldown?: number;
   learn_from_generation: boolean;
   budget_session: number | null;
+  budget_chunk?: number | null;
   target_fpr: number;
   [key: string]: unknown;
 }
@@ -224,11 +264,14 @@ export interface SessionMeta extends SessionSummary {
 
 export interface TraceRecord {
   t_unix: number;
-  kind: 'chat' | 'episode';
+  kind: 'chat' | 'episode' | 'reset';
   prompt?: string | null;
   completion?: string | null;
   pos_end: number;
   n_transactions: number;
+  tx_start?: number | null;
+  tx_end?: number | null;
+  tx_index?: number | null;
 }
 
 export interface CalibrationSummary {
@@ -283,6 +326,29 @@ export interface ChatResult {
   summary: RunnerSummary;
 }
 
+export type CounterfactualArmName = 'frozen' | 'anchor' | 'unguarded' | 'adapted';
+
+export interface CounterfactualArm {
+  completion: string;
+  n_tokens: number;
+  seconds: number;
+  delta_w_norm?: number;
+}
+
+export interface CounterfactualResult {
+  seed: number;
+  prompt: string;
+  turn_tx_start: number | null;
+  matched_snapshot: boolean;
+  had_intervention: boolean;
+  actual_completion: string;
+  delta_logp_vs_frozen: number | null;
+  turn_delta_w_norm: number;
+  total_drift_from_anchor: number;
+  per_layer_delta_w: number[];
+  arms: Partial<Record<CounterfactualArmName, CounterfactualArm>>;
+}
+
 export interface Sampling {
   max_new_tokens: number;
   temperature: number;
@@ -297,5 +363,12 @@ export interface Turn {
   completion: string;
   t_unix: number;
   pos_end: number;
+  tx_start?: number | null;
+  tx_end?: number | null;
   chunks: TransactionRecord[];
 }
+
+/** Chronological transcript item: either a chat turn or an explicit memory-reset divider. */
+export type TranscriptItem =
+  | { kind: 'turn'; turn: Turn }
+  | { kind: 'reset'; index: number; t_unix: number; tx_index: number | null };

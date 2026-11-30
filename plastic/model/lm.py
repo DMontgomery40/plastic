@@ -26,6 +26,23 @@ class PlasticCore(nn.Module):
         self.blocks = nn.ModuleList([PlasticBlock(cfg) for _ in range(cfg.n_layers)])
         self.norm_f = RMSNorm(cfg.d_model)
 
+    def init_state(
+        self,
+        batch: int,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> SessionState:
+        p = next(self.parameters())
+        dev = p.device if device is None else device
+        dt = p.dtype if dtype is None else dtype
+        st = SessionState.zeros(self.cfg, batch=batch, device=dev, dtype=dt)
+        if self.cfg.learn_init_state and self.cfg.memory == "linear":
+            for block, layer_state in zip(self.blocks, st.layers):
+                s0 = block.memory.initial_state(batch, device=dev, dtype=dt)
+                if s0 is not None:
+                    layer_state.S = s0
+        return st
+
     def forward(
         self,
         x: Tensor,
@@ -61,6 +78,8 @@ class _Base(nn.Module):
         return total
 
     def init_state(self, batch: int, device: torch.device | str | None = None) -> SessionState:
+        if hasattr(self, "core") and isinstance(self.core, PlasticCore):
+            return self.core.init_state(batch=batch, device=device)
         if device is None:
             device = next(self.parameters()).device
         return SessionState.zeros(self.cfg, batch=batch, device=device)

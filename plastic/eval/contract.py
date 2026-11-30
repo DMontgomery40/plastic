@@ -261,7 +261,24 @@ def adaptation_window(spec: ContractSpec, update_period: int | None) -> dict[str
 
 
 def run_contract(learner: Learner, spec: ContractSpec, *, seed: int = 0) -> dict[str, Any]:
+    """Evaluate the contract without retaining its experimental slow-weight updates.
+
+    The entry snapshot is restored on success, failure, or interruption. The learner
+    owns what its snapshot includes; this does not reset logs or measurement counters.
+    A restore failure propagates, with any experiment failure retained as its context.
+    """
     t0 = time.time()
+    snapshot = learner.snapshot_slow()
+    try:
+        report = _run_contract(learner, spec, snapshot, seed=seed)
+    finally:
+        learner.restore_slow(snapshot)
+    report["compute"]["wall_clock_s"] = time.time() - t0
+    return report
+
+
+def _run_contract(learner: Learner, spec: ContractSpec, snapshot: Any, *, seed: int) -> dict[str, Any]:
+    """Run the experiment arms inside the caller's slow-state lifetime."""
     split = split_combinations(k=spec.k, n_heldout=spec.n_heldout, seed=spec.split_seed)
     train, heldout = split
     window = adaptation_window(spec, getattr(learner, "update_period", lambda: None)())
@@ -270,7 +287,6 @@ def run_contract(learner: Learner, spec: ContractSpec, *, seed: int = 0) -> dict
         bind(list(train), tuple(spec.train_policies))
 
     before = measure(learner, spec, split, seed)
-    snapshot = learner.snapshot_slow()
 
     clean = make_stream(spec, split, seed, tag="stream_clean")
     corrective = make_stream(spec, split, seed, tag="stream_correct")
@@ -293,7 +309,6 @@ def run_contract(learner: Learner, spec: ContractSpec, *, seed: int = 0) -> dict
     after_poison = measure(learner, spec, split, seed)
     rec_correct = learner.consume(corrective)
     after_correction = measure(learner, spec, split, seed)
-    learner.restore_slow(snapshot)
 
     def _avg_transfer(m: dict[str, Any]) -> float:
         rows = m["transfer"].values()
@@ -359,7 +374,6 @@ def run_contract(learner: Learner, spec: ContractSpec, *, seed: int = 0) -> dict
             "tokens_consumed": tokens_consumed,
             "tokens_measured": tokens_measured,
             "tokens_measured_without_context": plain,
-            "wall_clock_s": time.time() - t0,
         },
     }
 

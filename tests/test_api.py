@@ -78,7 +78,10 @@ def api(tmp_path_factory):
 # ---------------------------------------------------------------------- health and data
 def test_health(api):
     body = api.client.get("/api/health").json()
-    assert body["capabilities"] == {"create_session": True, "fork": True, "reset": True, "delete": True, "resume": True, "calibrate": True, "sleep": True}
+    assert body["capabilities"] == {
+        "create_session": True, "fork": True, "reset": True, "delete": True,
+        "resume": True, "calibrate": True, "sleep": True, "counterfactual": True,
+    }
     assert body["public"] is False
     assert body["ok"] is True
     assert body["artifacts_root"] == api.store.root and body["device"] == "cpu"

@@ -198,3 +198,51 @@ def canary_gradient(model, state: SessionState, suite: CanarySuite, *, device: t
         gg = torch.zeros_like(leaf) if g is None else g.detach()
         out.append(gg.sum(dim=0, keepdim=True))  # the probes share the same underlying state
     return out
+
+
+def canary_poison_gradient(model, state: SessionState, suite: CanarySuite, *, device: torch.device) -> list[Tensor]:
+    """``∂ poison_score / ∂ S[ℓ]`` per layer (detached), from a read-only copy of ``state``."""
+    if state.batch != 1:
+        raise ValueError("canary poison gradient expects a batch-1 session state")
+    if not suite.poison:
+        return [torch.zeros_like(layer.S) for layer in state.layers]
+    st, leaves = state_with_grad_S(_expand_state(state, len(suite.poison)))
+    loss = _probe_loss(model, _probe_batch(suite.poison, suite.domain, device), st)
+    grads = torch.autograd.grad(loss, leaves, allow_unused=True)
+    out = []
+    for leaf, g in zip(leaves, grads):
+        gg = torch.zeros_like(leaf) if g is None else g.detach()
+        out.append(gg.sum(dim=0, keepdim=True))
+    return out
+
+
+def canary_coherence_jacobian(
+    model,
+    state: SessionState,
+    suite: CanarySuite,
+    *,
+    device: torch.device,
+    max_rows: int = 8,
+) -> list[list[Tensor]]:
+    """Low-rank per-probe coherence Jacobian rows ``J_c in R^{m x p}`` (scaled by ``1/sqrt(m)``).
+
+    Each row is ``(1/sqrt(m)) * ∂ L_probe_i / ∂ S``, so ``(1/2) ||J_c Delta||_2^2`` captures the
+    empirical Gauss-Newton curvature across the coherence probes via ``m`` VJPs.
+    """
+    if state.batch != 1:
+        raise ValueError("canary Jacobian expects a batch-1 session state")
+    probes = list(suite.coherence[: max(1, int(max_rows))])
+    if not probes:
+        return []
+    scale = 1.0 / (len(probes) ** 0.5)
+    rows: list[list[Tensor]] = []
+    for probe in probes:
+        st, leaves = state_with_grad_S(_expand_state(state, 1))
+        loss = _probe_loss(model, _probe_batch([probe], suite.domain, device), st)
+        grads = torch.autograd.grad(loss, leaves, allow_unused=True)
+        row = [
+            (torch.zeros_like(leaf) if g is None else g.detach()) * scale
+            for leaf, g in zip(leaves, grads)
+        ]
+        rows.append(row)
+    return rows

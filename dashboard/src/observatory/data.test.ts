@@ -73,8 +73,9 @@ describe('observatory data', () => {
   it('round-trips shareable routes', () => {
     const r = { view: 'runs' as const, run: 'final_step250_seed0_exclude', arm: 'dream' };
     expect(parseRoute(formatRoute(r))).toEqual(r);
-    expect(parseRoute('#sleep')).toEqual({ view: 'runs', run: null, arm: null });
+    expect(parseRoute('#sleep/anatomy/run1/arm1')).toEqual({ view: 'anatomy', run: 'run1', arm: 'arm1' });
+    expect(parseRoute('#archive')).toEqual({ view: 'runs', run: null, arm: null });
     expect(parseRoute('#chat')).toEqual({ view: 'runs', run: null, arm: null });
-    expect(formatRoute({ view: 'runs', run: null, arm: 'dream' })).toBe('#sleep/runs');
+    expect(formatRoute({ view: 'runs', run: null, arm: 'dream' })).toBe('#archive/runs');
   });
 });

@@ -1,6 +1,6 @@
 // Formatting and labeling. Every label here is a STATE, stated once, never an explanation.
 
-import type { DecisionKind, HarnessConfig, RunnerSummary, TraceRecord, TransactionRecord, Turn } from './types';
+import type { ChunkSignals, DecisionKind, HarnessConfig, RunnerSummary, TraceRecord, TransactionRecord, TranscriptItem, Turn } from './types';
 
 export const DECISION_COLOR: Record<DecisionKind, string> = {
   commit: '#4ad6a7',
@@ -124,21 +124,149 @@ export function chunkSource(tx: TransactionRecord): 'prompt' | 'model' | 'mixed'
   return 'unknown';
 }
 
-/** Group a session's transactions under its chat turns by position. Chunks before the first turn (none, normally) are dropped. */
-export function turnsFromTrace(trace: TraceRecord[], transactions: TransactionRecord[]): Turn[] {
+// ---- Harness v2 optional signal readers (gracefully null on v1 logs) -----------------------------
+
+export function signalEWealth(sig: ChunkSignals | undefined): number | null {
+  if (!sig) return null;
+  if (isFinite_(sig.e_wealth)) return sig.e_wealth;
+  if (isFinite_(sig.wealth)) return sig.wealth;
+  return null;
+}
+
+export function signalEValue(sig: ChunkSignals | undefined): number | null {
+  if (!sig) return null;
+  return isFinite_(sig.e_value) ? sig.e_value : null;
+}
+
+export function signalWriteAuthority(sig: ChunkSignals | undefined): number | null {
+  if (!sig) return null;
+  if (isFinite_(sig.write_authority)) return sig.write_authority;
+  if (isFinite_(sig.risk_scale)) return sig.risk_scale;
+  return null;
+}
+
+export function signalSafetyQuadratic(sig: ChunkSignals | undefined): number | null {
+  if (!sig) return null;
+  if (isFinite_(sig.safety_quadratic)) return sig.safety_quadratic;
+  if (isFinite_(sig.fisher_safe_quad)) return sig.fisher_safe_quad;
+  return null;
+}
+
+export function summaryEWealth(summary: RunnerSummary | undefined): number | null {
+  if (!summary) return null;
+  if (isFinite_(summary.e_wealth)) return summary.e_wealth;
+  if (isFinite_(summary.wealth)) return summary.wealth;
+  return null;
+}
+
+export function summaryEThreshold(summary: RunnerSummary | undefined): number | null {
+  if (!summary) return null;
+  if (isFinite_(summary.e_threshold)) return summary.e_threshold;
+  if (isFinite_(summary.wealth_threshold)) return summary.wealth_threshold;
+  return null;
+}
+
+export function summaryWriteAuthority(summary: RunnerSummary | undefined): number | null {
+  if (!summary) return null;
+  if (isFinite_(summary.write_authority)) return summary.write_authority;
+  if (isFinite_(summary.risk_scale)) return summary.risk_scale;
+  return null;
+}
+
+/**
+ * Group a session's trace (chats and resets) with its transactions.
+ *
+ * When trace entries carry monotonic `tx_start` / `tx_end` (B2 fix), turns preserve chronological trace order
+ * across `reset()` calls and match chunks strictly by `tx.index >= tx_start && tx.index < tx_end` so Reset never
+ * scrambles turn order or attaches pre-reset chunks to post-reset turns. Legacy traces without `tx_start` fall
+ * back to positional grouping.
+ */
+export function transcriptFromTrace(trace: TraceRecord[], transactions: TransactionRecord[]): TranscriptItem[] {
+  const hasTxBounds = trace.some((t) => t.kind === 'chat' && isFinite_(t.tx_start) && isFinite_(t.tx_end));
+  const hasResets = trace.some((t) => t.kind === 'reset');
+  const byIndex = transactions.slice().sort((a, b) => a.index - b.index);
+
+  if (hasTxBounds || hasResets) {
+    const items: TranscriptItem[] = [];
+    let turnIndex = 0;
+    let resetIndex = 0;
+    let segPosStart = 0;
+    let cursorTx = 0;
+    for (const rec of trace) {
+      if (rec.kind === 'reset') {
+        items.push({
+          kind: 'reset',
+          index: resetIndex,
+          t_unix: rec.t_unix,
+          tx_index: isFinite_(rec.tx_index) ? rec.tx_index : null,
+        });
+        resetIndex += 1;
+        segPosStart = 0;
+        if (isFinite_(rec.tx_index)) cursorTx = Math.max(cursorTx, rec.tx_index);
+        continue;
+      }
+      if (rec.kind !== 'chat') continue;
+      let chunks: TransactionRecord[];
+      if (isFinite_(rec.tx_start) && isFinite_(rec.tx_end)) {
+        chunks = byIndex.filter((tx) => tx.index >= (rec.tx_start as number) && tx.index < (rec.tx_end as number));
+        cursorTx = Math.max(cursorTx, rec.tx_end as number);
+      } else {
+        chunks = byIndex.filter((tx) => tx.index >= cursorTx && tx.pos_start >= segPosStart && tx.pos_end <= rec.pos_end);
+        if (isFinite_(rec.n_transactions) && chunks.length > rec.n_transactions) {
+          chunks = chunks.slice(chunks.length - rec.n_transactions);
+        }
+        if (chunks.length > 0) cursorTx = chunks[chunks.length - 1].index + 1;
+      }
+      segPosStart = rec.pos_end;
+      items.push({
+        kind: 'turn',
+        turn: {
+          index: turnIndex,
+          prompt: rec.prompt ?? '',
+          completion: rec.completion ?? '',
+          t_unix: rec.t_unix,
+          pos_end: rec.pos_end,
+          tx_start: rec.tx_start ?? (chunks[0]?.index ?? null),
+          tx_end: rec.tx_end ?? (chunks.length ? chunks[chunks.length - 1].index + 1 : null),
+          chunks,
+        },
+      });
+      turnIndex += 1;
+    }
+    return items;
+  }
+
+  // Legacy traces (no tx_start / no reset markers): preserve exact historical behavior
   const chats = trace.filter((t) => t.kind === 'chat').slice().sort((a, b) => a.pos_end - b.pos_end);
   const sorted = transactions.slice().sort((a, b) => a.pos_start - b.pos_start);
-  const out: Turn[] = [];
+  const out: TranscriptItem[] = [];
   let start = 0;
   chats.forEach((t, i) => {
     let chunks = sorted.filter((tx) => tx.pos_start >= start && tx.pos_end <= t.pos_end);
-    // the trace and the chunk log are each cut to their newest records, so the first turn shown has no known start:
-    // its own chunk count says how many of the chunks that end before it belong to it
     if (i === 0 && isFinite_(t.n_transactions) && chunks.length > t.n_transactions) chunks = chunks.slice(chunks.length - t.n_transactions);
-    out.push({ index: i, prompt: t.prompt ?? '', completion: t.completion ?? '', t_unix: t.t_unix, pos_end: t.pos_end, chunks });
+    out.push({
+      kind: 'turn',
+      turn: {
+        index: i,
+        prompt: t.prompt ?? '',
+        completion: t.completion ?? '',
+        t_unix: t.t_unix,
+        pos_end: t.pos_end,
+        tx_start: chunks[0]?.index ?? null,
+        tx_end: chunks.length ? chunks[chunks.length - 1].index + 1 : null,
+        chunks,
+      },
+    });
     start = t.pos_end;
   });
   return out;
+}
+
+/** Group a session's transactions under its chat turns (filters out reset markers). */
+export function turnsFromTrace(trace: TraceRecord[], transactions: TransactionRecord[]): Turn[] {
+  return transcriptFromTrace(trace, transactions)
+    .filter((item): item is { kind: 'turn'; turn: Turn } => item.kind === 'turn')
+    .map((item) => item.turn);
 }
 
 export interface TurnTotalsData {

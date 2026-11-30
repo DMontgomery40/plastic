@@ -1,7 +1,19 @@
 import { useEffect, useRef } from 'react';
-import { DECISION_COLOR, DECISION_GLYPH, DECISION_LABEL, fmt, fmtInt, isFinite_, wouldKind } from './format';
+import {
+  DECISION_COLOR,
+  DECISION_GLYPH,
+  DECISION_LABEL,
+  fmt,
+  fmtInt,
+  isFinite_,
+  signalEValue,
+  signalEWealth,
+  signalSafetyQuadratic,
+  signalWriteAuthority,
+  wouldKind,
+} from './format';
 import { explainReason } from './reasons';
-import { normOutcome, rollbackLimits, verdictSentence } from './status';
+import { cusumDirection, normOutcome, rollbackLimits, verdictSentence } from './status';
 import { DecisionTag, NormCompare } from './statusParts';
 import { useStore } from './store';
 import type { TransactionRecord } from './types';
@@ -28,7 +40,8 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
 /** Reasons of the applied decision, plus (observational mode) the ones the guard would have acted on. */
 function reasonsOf(tx: TransactionRecord) {
   const list = [...tx.decision.reasons, ...tx.requested.reasons.filter((r) => !tx.decision.reasons.includes(r))];
-  return list.filter((r) => r !== 'log_only').map(explainReason);
+  const dir = tx.signals.cusum_direction ?? cusumDirection(tx.signals.cusum_s_hi, tx.signals.cusum_s_lo);
+  return list.filter((r) => r !== 'log_only').map((r) => explainReason(r, { cusumDirection: dir }));
 }
 
 /**
@@ -42,6 +55,12 @@ export function WhyBody({ tx }: { tx: TransactionRecord }) {
   const limits = rollbackLimits(tx);
   const s = tx.signals;
   const z = Object.entries(s.z ?? {}).filter(([, v]) => isFinite_(v));
+  const eWealth = signalEWealth(s);
+  const eValue = signalEValue(s);
+  const writeAuth = signalWriteAuthority(s);
+  const safetyQuad = signalSafetyQuadratic(s);
+  const dir = s.cusum_direction ?? cusumDirection(s.cusum_s_hi, s.cusum_s_lo);
+
   return (
     <>
       <div className="px-4 py-3">
@@ -70,7 +89,12 @@ export function WhyBody({ tx }: { tx: TransactionRecord }) {
             ))}
           </ul>
         )}
-        {s.cusum_alarm ? <p className="mt-3 text-sm font-semibold text-status-rollback">The update-size alarm fired on this chunk.</p> : null}
+        {s.cusum_alarm ? (
+          <p className="mt-3 text-sm font-semibold text-status-rollback">
+            The two-sided update-size alarm fired on this chunk
+            {dir === 'up' ? ' (upward shift)' : dir === 'down' ? ' (downward shift)' : ''}.
+          </p>
+        ) : null}
       </Section>
 
       <Section title="Memory change: proposed vs accepted">
@@ -78,8 +102,19 @@ export function WhyBody({ tx }: { tx: TransactionRecord }) {
         <dl className="mt-2">
           <Row k="Budget charged by this chunk" v={fmt(tx.accepted?.budget_charge)} />
           <Row k="Budget used after" v={`${fmt(tx.accepted?.budget_used)}${tx.accepted?.budget_remaining === null || tx.accepted?.budget_remaining === undefined ? ' · no cap' : ` · ${fmt(tx.accepted.budget_remaining)} left`}`} />
+          {writeAuth !== null ? <Row k="Write authority (γ)" v={fmt(writeAuth, 3)} /> : null}
         </dl>
       </Section>
+
+      {eWealth !== null || eValue !== null || safetyQuad !== null ? (
+        <Section title="Anytime-valid safety">
+          <dl>
+            {eWealth !== null ? <Row k="Safety wealth (W_t)" v={fmt(eWealth)} /> : null}
+            {eValue !== null ? <Row k="Chunk e-value (e_t)" v={fmt(eValue)} /> : null}
+            {safetyQuad !== null ? <Row k="Safe-anchor quadratic" v={fmt(safetyQuad)} /> : null}
+          </dl>
+        </Section>
+      ) : null}
 
       {limits ? (
         <Section title="What rollback did not undo">
@@ -107,6 +142,9 @@ export function WhyBody({ tx }: { tx: TransactionRecord }) {
           {isFinite_(s.surprise_mean) ? <Row k="Inner surprise" v={fmt(s.surprise_mean)} /> : null}
           {isFinite_(s.beta_mean) ? <Row k="Inner step size" v={fmt(s.beta_mean)} /> : null}
           {isFinite_(s.write_norm_sum) ? <Row k="Write norm" v={fmt(s.write_norm_sum)} /> : null}
+          {isFinite_(s.cusum_s_hi) || isFinite_(s.cusum_s_lo) ? (
+            <Row k="CUSUM (up / down)" v={`${fmt(s.cusum_s_hi, 2)} ↑ / ${fmt(s.cusum_s_lo, 2)} ↓`} />
+          ) : null}
           {z.length ? <Row k="Robust z-scores" v={z.map(([name, v]) => `${name} ${fmt(v, 2)}`).join(' · ')} /> : null}
           <Row k="Decision time" v={`${fmt(tx.seconds, 2)} s`} />
         </dl>
@@ -140,7 +178,6 @@ export function WhyDrawer() {
   }, [open, selectChunk]);
 
   if (!tx) {
-    // the chunk is no longer loaded (session switched or log trimmed): say so rather than render nothing
     return selected === null ? null : (
       <aside role="dialog" aria-label="Chunk detail" className="fixed inset-y-0 right-0 z-40 w-full max-w-[420px] border-l border-edge-strong bg-surface-raised p-4 shadow-xl">
         <p className="text-sm text-ink-primary">Chunk {selected} is not in the loaded history.</p>

@@ -1,0 +1,100 @@
+{
+  "job_b": {
+    "d=64": {
+      "v1_job_b_sigmoid_b0": {
+        "beta_mean": 0.501,
+        "median_samples_to_1e-6": 2436.0,
+        "slope_median": 2.7551,
+        "slope_mean": 2.7588,
+        "slope_ci95": 0.0242
+      },
+      "v1_memory_init_sigmoid": {
+        "beta_mean": 0.49996,
+        "median_samples_to_1e-6": 2306.0,
+        "slope_median": 2.608,
+        "slope_mean": 2.6163,
+        "slope_ci95": 0.0184
+      },
+      "v2_endpoint_beta_init": {
+        "beta_mean": 1.0,
+        "median_samples_to_1e-6": 1728.0,
+        "slope_median": 1.9543,
+        "slope_mean": 1.9486,
+        "slope_ci95": 0.015
+      },
+      "v2_beta1_exact": {
+        "beta_mean": 1.0,
+        "median_samples_to_1e-6": 1725.0,
+        "slope_median": 1.9509,
+        "slope_mean": 1.9488,
+        "slope_ci95": 0.0151
+      },
+      "sample_reduction_pct_vs_v1_job_b": 29.06,
+      "sample_reduction_pct_vs_v1_mem_init": 25.07
+    },
+    "d=128": {
+      "v1_job_b_sigmoid_b0": {
+        "beta_mean": 0.50015,
+        "median_samples_to_1e-6": 4961.0,
+        "slope_median": 2.8054,
+        "slope_mean": 2.808,
+        "slope_ci95": 0.0137
+      },
+      "v1_memory_init_sigmoid": {
+        "beta_mean": 0.49996,
+        "median_samples_to_1e-6": 4688.0,
+        "slope_median": 2.651,
+        "slope_mean": 2.6518,
+        "slope_ci95": 0.0126
+      },
+      "v2_endpoint_beta_init": {
+        "beta_mean": 1.0,
+        "median_samples_to_1e-6": 3505.0,
+        "slope_median": 1.982,
+        "slope_mean": 1.9861,
+        "slope_ci95": 0.0108
+      },
+      "v2_beta1_exact": {
+        "beta_mean": 1.0,
+        "median_samples_to_1e-6": 3506.0,
+        "slope_median": 1.9826,
+        "slope_mean": 1.986,
+        "slope_ci95": 0.0108
+      },
+      "sample_reduction_pct_vs_v1_job_b": 29.35,
+      "sample_reduction_pct_vs_v1_mem_init": 25.23
+    }
+  },
+  "mqar": {
+    "v1_delta": {
+      "params": 81816,
+      "elapsed_s": 25.92,
+      "eval_acc_curve": {
+        "step_200": 0.13281,
+        "step_400": 0.22754,
+        "step_500": 0.23877
+      },
+      "final_eval_acc": 0.23877
+    },
+    "v2_deltaproduct_ball_retract": {
+      "params": 92072,
+      "elapsed_s": 55.22,
+      "eval_acc_curve": {
+        "step_200": 0.16162,
+        "step_400": 0.2666,
+        "step_500": 0.27051
+      },
+      "final_eval_acc": 0.27051
+    },
+    "v2_deltaproduct_coupled_iss": {
+      "params": 92072,
+      "elapsed_s": 52.89,
+      "eval_acc_curve": {
+        "step_200": 0.13135,
+        "step_400": 0.15332,
+        "step_500": 0.15381
+      },
+      "final_eval_acc": 0.15381
+    }
+  }
+}

@@ -10,6 +10,7 @@ model.
 
 from __future__ import annotations
 
+import os
 import threading
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -21,16 +22,42 @@ from plastic.session.runner import Session
 from plastic.store import ArtifactStore
 
 
+_DTYPE_MAP: dict[str, torch.dtype] = {
+    "float32": torch.float32,
+    "fp32": torch.float32,
+    "bfloat16": torch.bfloat16,
+    "bf16": torch.bfloat16,
+    "float16": torch.float16,
+    "fp16": torch.float16,
+}
+
+
+def resolve_pretrained_dtype(device: torch.device | str, dtype: torch.dtype | str | None = None) -> torch.dtype:
+    """Resolve the dtype for a pretrained backend (respecting PUBLIC_DTYPE when unset)."""
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    raw = dtype if isinstance(dtype, str) else os.environ.get("PUBLIC_DTYPE", "").strip().lower()
+    if raw and raw in _DTYPE_MAP:
+        chosen = _DTYPE_MAP[raw]
+        dev = torch.device(device)
+        # avoid unsupported float16 on CPU
+        if dev.type == "cpu" and chosen == torch.float16:
+            return torch.float32
+        return chosen
+    return torch.float32
+
+
 class SignatureMismatch(RuntimeError):
     """The session on disk was created against a different checkpoint of its model."""
 
 
 class ModelCachingStore(ArtifactStore):
-    """An artifact store that returns the same loaded model for repeated calls."""
+    """An artifact store that returns the same loaded model or pretrained backend for repeated calls."""
 
     def __init__(self, root: str) -> None:
         super().__init__(root)
         self._models: dict[tuple[str, str], tuple[Any, Any, dict[str, Any]]] = {}
+        self._pretrained: dict[tuple[str, str, str, str], Any] = {}
         self._guard = threading.Lock()
 
     def load_checkpoint(self, model_id: str, device: torch.device | str = "cpu"):  # type: ignore[override]
@@ -43,10 +70,49 @@ class ModelCachingStore(ArtifactStore):
         with self._guard:
             return self._models.setdefault(key, loaded)
 
+    def load_pretrained_backend(
+        self,
+        kind: str,
+        checkpoint_dir: str,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype | str | None = None,
+    ) -> Any:
+        """Load and memoize a pretrained backend (TTT or Qwen) so all sessions share one read-only model."""
+        eff_dtype = resolve_pretrained_dtype(device, dtype)
+        canon_dir = os.path.abspath(checkpoint_dir)
+        key = (str(kind), canon_dir, str(device), str(eff_dtype))
+        with self._guard:
+            hit = self._pretrained.get(key)
+        if hit is not None:
+            return hit
+        if kind == "qwen":
+            from plastic.backends.qwen import QwenBackend
+
+            loaded = QwenBackend.load(checkpoint_dir, device=device, dtype=eff_dtype)
+        elif kind == "ttt":
+            from plastic.backends.ttt_lm.backend import TTTBackend
+
+            loaded = TTTBackend.load(checkpoint_dir, device=device, dtype=eff_dtype)
+        else:
+            raise ValueError(f"unsupported pretrained backend kind: {kind}")
+        with self._guard:
+            return self._pretrained.setdefault(key, loaded)
+
     def drop_model(self, model_id: str) -> None:
+        ckpt_dir: str | None = None
+        try:
+            rec = self.load_model_record(model_id)
+            if rec.get("checkpoint_dir"):
+                ckpt_dir = os.path.abspath(str(rec["checkpoint_dir"]))
+        except Exception:  # noqa: BLE001
+            ckpt_dir = None
         with self._guard:
             for key in [k for k in self._models if k[0] == model_id]:
                 self._models.pop(key, None)
+            if ckpt_dir is not None:
+                for pkey in [k for k in self._pretrained if k[1] == ckpt_dir]:
+                    self._pretrained.pop(pkey, None)
 
 
 class SessionRegistry:

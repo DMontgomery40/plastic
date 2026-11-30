@@ -33,6 +33,16 @@ class ChatRequest(BaseModel):
     seed: int | None = None
 
 
+class CounterfactualRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    turn_tx_start: int | None = Field(default=None, ge=0)
+    arms: list[Literal["frozen", "anchor", "unguarded", "adapted"]] | None = None
+    max_new_tokens: int = Field(default=64, ge=0, le=512)
+    temperature: float = Field(default=0.7, gt=0.0)
+    top_k: int = Field(default=40, ge=0)
+    seed: int | None = Field(default=None, ge=0)
+
+
 class ForkRequest(BaseModel):
     child_session_id: str | None = None
 

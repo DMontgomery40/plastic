@@ -130,7 +130,7 @@ export function LineChartPanel<T extends object>({
             strokeWidth={1.5}
             label={{
               value: ref.label,
-              position: 'right',
+              position: 'insideTopRight',
               fill: ref.color ?? CHART.reference,
               fontSize: CHART.axisLabelFontSize,
             }}

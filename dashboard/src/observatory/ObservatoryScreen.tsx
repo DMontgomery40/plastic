@@ -18,18 +18,19 @@ export interface Route {
   arm: string | null;
 }
 
-/** #sleep/<view>/<run>/<arm>: every screen state has a shareable link. */
+/** #archive/<view>/<run>/<arm> (or legacy #sleep/...): every screen state has a shareable link. */
 export function parseRoute(hash: string): Route {
   const [head, view, run, arm] = hash.replace(/^#/, '').split('/');
+  const validHead = head === 'archive' || head === 'sleep';
   return {
-    view: head === 'sleep' && (VIEWS as readonly string[]).includes(view) ? (view as View) : 'runs',
+    view: validHead && (VIEWS as readonly string[]).includes(view) ? (view as View) : 'runs',
     run: run ? decodeURIComponent(run) : null,
     arm: arm ? decodeURIComponent(arm) : null,
   };
 }
 
 export function formatRoute(r: Route): string {
-  return ['#sleep', r.view, r.run, r.run ? r.arm : null].filter(Boolean).map((p, i) => (i === 0 ? p : encodeURIComponent(p as string))).join('/');
+  return ['#archive', r.view, r.run, r.run ? r.arm : null].filter(Boolean).map((p, i) => (i === 0 ? p : encodeURIComponent(p as string))).join('/');
 }
 
 export function ObservatoryScreen() {

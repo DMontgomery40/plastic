@@ -9,7 +9,7 @@ import { SignalsScreen } from './signals/SignalsScreen';
 import { TABS, useStore } from './store';
 import { Button, ErrorBanner } from './ui';
 
-// the Sleep observatory is loaded on demand so the chat screens do not carry its code
+// the Archive observatory is loaded on demand so the live workbench does not carry its code
 const ObservatoryScreen = lazy(() => import('../observatory/ObservatoryScreen').then((m) => ({ default: m.ObservatoryScreen })));
 
 function isTyping(target: EventTarget | null): boolean {
@@ -25,6 +25,7 @@ export default function App() {
   const bootstrap = useStore((s) => s.bootstrap);
   const health = useStore((s) => s.health);
   const healthChecked = useStore((s) => s.healthChecked);
+  const waking = useStore((s) => s.waking);
   const health_public = health?.public ?? false;
 
   useEffect(() => {
@@ -45,26 +46,50 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [setTab]);
 
-  // the Sleep observatory reads archived runs shipped with the page, so it stays available without the service
-  // a #sleep/... link belongs to the Sleep tab; leaving the tab drops it so a reload opens the tab shown
+  // Keep #archive/... (and legacy #sleep/...) synchronized with the Archive tab
   useEffect(() => {
-    if (tab !== 'sleep' && window.location.hash.startsWith('#sleep')) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    const onHash = () => {
+      const h = window.location.hash;
+      if (h.startsWith('#sleep') || h.startsWith('#archive')) {
+        if (h.startsWith('#sleep')) {
+          window.history.replaceState(null, '', '#archive' + h.slice('#sleep'.length));
+        }
+        setTab('sleep');
+      }
+    };
+    onHash();
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, [setTab]);
+
+  useEffect(() => {
+    const h = window.location.hash;
+    if (tab !== 'sleep' && (h.startsWith('#sleep') || h.startsWith('#archive'))) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
   }, [tab]);
 
-  const offline = healthChecked && health === null && tab !== 'sleep';
+  const offline = healthChecked && health === null && !waking && tab !== 'sleep';
   const View = tab === 'chat' ? ChatScreen : tab === 'signals' ? SignalsScreen : tab === 'sleep' ? ObservatoryScreen : SessionsScreen;
 
   return (
     <div className="min-h-screen bg-surface">
       <Header />
-      {tab !== 'sleep' && !offline ? <StatusHeader /> : null}
+      {tab !== 'sleep' && !offline && !waking ? <StatusHeader /> : null}
       <main className="mx-auto max-w-[1500px] px-4 py-4">
         {error ? (
           <div className="mb-4">
             <ErrorBanner message={error} onDismiss={clearError} />
           </div>
         ) : null}
-        {offline ? (
+        {waking && health === null && tab !== 'sleep' ? (
+          <Empty
+            title="Waking inference worker…"
+            detail="The serverless worker is starting up and loading model weights. Connecting automatically."
+          >
+            <Button onClick={() => void bootstrap()}>Retry now</Button>
+          </Empty>
+        ) : offline ? (
           <Empty
             title="Connection unavailable."
             detail={health_public ? 'Try again in a moment.' : 'Start the service and reconnect.'}

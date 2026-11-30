@@ -27,14 +27,15 @@ class HarnessConfig:
     # budgets on the complete state delta (Frobenius norm over all layers)
     budget_chunk: float | None = None
     budget_session: float | None = None
+    budget_path: float | None = None  # deterministic full-state path budget B_path
     fisher_drift_max: float | None = None
 
-    # projection against the coherence-canary gradient
+    # projection against the coherence-canary gradient (calibrated canary_alignment overrides when present)
     project_eps_dot: float = 0.0
     project_eps_cos: float = 0.02
     project_max_removed: float = 0.5
 
-    # sequential change detection on log update norm
+    # sequential change detection on log update norm (legacy v1 CUSUM)
     cusum_k: float = 0.5
     cusum_h: float = 5.0
     # response to a CUSUM alarm. freeze_on_alarm=False: the chunk still rolls back but the
@@ -44,9 +45,38 @@ class HarnessConfig:
     freeze_on_alarm: bool = True
     alarm_cooldown: int = 0
 
+    # Harness v2: anytime-valid whitened e-process & CPC smooth risk-damped write authority
+    enable_e_process: bool = True
+    e_stride: int = 4
+    e_soft_threshold: float | None = None
+    e_hard_threshold: float | None = None
+    e_damp_power: float = 1.0
+    use_cpc_control: bool = False
+
+    # Harness v2: optional N2 full-abort (restores activation/conv buffers & last_logits on rollback)
+    full_abort_on_rollback: bool = False
+
+    # Harness v2: curvature-aware multi-constraint QCQP & SafeAnchor subspace tracking
+    enable_qcqp: bool = False
+    qcqp_poison_kappa: float = 0.0
+    qcqp_safe_rank: int = 4
+    qcqp_safe_tau: float | None = None
+
     history_window: int = 64
     target_fpr: float = 0.01
     learn_from_generation: bool = False
+
+    @classmethod
+    def v2(cls, **overrides: Any) -> "HarnessConfig":
+        """Convenience preset enabling Harness v2 controls (CPC smooth damping, QCQP, no CUSUM bricking)."""
+        defaults: dict[str, Any] = {
+            "enable_e_process": True,
+            "use_cpc_control": True,
+            "freeze_on_alarm": False,
+            "enable_qcqp": True,
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

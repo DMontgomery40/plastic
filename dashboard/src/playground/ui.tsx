@@ -7,7 +7,7 @@ type Tone = 'default' | 'primary' | 'danger';
 export function Button({ tone = 'default', className = '', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { tone?: Tone }) {
   const tones: Record<Tone, string> = {
     default: 'border-edge-strong bg-surface-overlay text-ink-primary hover:border-accent',
-    primary: 'border-accent bg-accent text-ink-inverse hover:bg-accent-hover',
+    primary: 'border-accent bg-accent text-ink-inverse hover:bg-accent-hover disabled:bg-surface-overlay',
     danger: 'border-status-rollback bg-surface-overlay text-status-rollback hover:bg-statusFill-rollback hover:text-ink-primary',
   };
   return (

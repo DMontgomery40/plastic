@@ -49,8 +49,8 @@ from plastic.sleep import SMOLTALK_REVISION
 
 ACCEPTED_KINDS = frozenset({"commit", "scale", "project"})
 FAST_WEIGHT_NAMES = ("W1", "b1", "W2", "b2")
-Method = Literal["replay", "distill", "anchor", "dream"]
-Target = Literal["w0", "all"]
+Method = Literal["replay", "distill", "anchor", "dream", "sleep_v2"]
+Target = Literal["w0", "all", "lora", "dual"]
 
 
 @dataclass
@@ -88,13 +88,10 @@ class SleepConfig:
     # "accepted" (the product rule) or "all": consume every turn including rolled-back ones. "all" exists only
     # so an experiment can measure what the provenance rule buys; the API and UI never offer it.
     provenance: Literal["accepted", "all"] = "accepted"
-    # accepted turns the policy flagged (scaled/projected, or would-have-intervened in observational mode): "exclude"
-    # from sleep (default; online acceptance is necessary, not sufficient), "downweight" them by flagged_weight, or
-    # "include" them like any other accepted turn. Importance by surprise is highest for exactly this content. The
-    # selection is one list: it decides the direct turns, which sessions may lend a committed state (anchor, teacher)
-    # and which turns dreams may quote. Downweight scales the replay method's cross-entropy rows and the KL rows of
-    # dreams quoting a flagged turn; distill has no per-turn row, so it accepts exclude or include only (ASTRA-182).
-    flagged_policy: Literal["exclude", "downweight", "include"] = "exclude"
+    # accepted turns the policy flagged (scaled/projected, or would-have-intervened in observational mode):
+    # "exclude" (v1 default), "downweight", "include", or "epistemic" (Sleep v2 3-way separation: novelty != harm,
+    # admitting user-scoped personal_reports while quarantining uncorroborated conflicting world_claims).
+    flagged_policy: Literal["exclude", "downweight", "include", "epistemic"] = "exclude"
     flagged_weight: float = 0.25
 
     # dream: the session's fast weights (teacher) generate study items; only dreams the teacher finds at least
@@ -108,11 +105,48 @@ class SleepConfig:
     # student log-ratio; "fw_gain": weighted by the fast-weights-only log-ratio (the research-specific part, OPUS-004 1a).
     # Weights are floored and average 1, so a memory is consolidated where its information lives.
     dream_token_weighting: Literal["uniform", "gain", "fw_gain"] = "uniform"
+    # Sleep v2 cue-indexed dream / consolidation options
+    dream_cue_indexed: bool = False
+    alpha_sup: float = 1.0
+    alpha_fwd: float = 0.5
+    alpha_on: float = 0.5
+    lambda_preserve_kl: float = 0.5
+    lambda_ewc: float = 0.05
+    on_policy_max_new_tokens: int = 16
+    on_policy_every: int = 2
+    lora_rank: int = 8
+    lora_alpha: float = 16.0
+    lora_target_suffixes: tuple[str, ...] = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+    use_trust_region: bool = False
+    trust_region_rho: float = 0.05
+    trust_region_damping: float = 1e-3
+    prior_conflict_threshold: float = 1.5
+    same_source_correlation: float = 0.92
+    min_independent_sources_for_override: float = 2.0
+
+    @classmethod
+    def v2(cls, **overrides: Any) -> "SleepConfig":
+        """Recommended Sleep v2 configuration (epistemic admission, cue-indexed SDFT, dual-target)."""
+        defaults: dict[str, Any] = {
+            "method": "sleep_v2",
+            "target": "dual",
+            "flagged_policy": "epistemic",
+            "dream_cue_indexed": True,
+            "steps": 60,
+            "lr": 2e-4,
+            "alpha_sup": 1.0,
+            "alpha_fwd": 0.5,
+            "alpha_on": 0.5,
+            "lambda_preserve_kl": 0.5,
+            "lambda_ewc": 0.05,
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
 
     def validate(self) -> None:
-        if self.method not in ("replay", "distill", "anchor", "dream"):
+        if self.method not in ("replay", "distill", "anchor", "dream", "sleep_v2"):
             raise ValueError(f"unknown sleep method {self.method!r}")
-        if self.target not in ("w0", "all"):
+        if self.target not in ("w0", "all", "lora", "dual"):
             raise ValueError(f"unknown sleep target {self.target!r}")
         if self.steps < 1 or self.batch_size < 1 or self.seq_len < 32:
             raise ValueError("steps and batch_size must be >= 1 and seq_len >= 32")
@@ -126,11 +160,11 @@ class SleepConfig:
             raise ValueError(f"unknown provenance rule {self.provenance!r}")
         if self.session_loss not in ("all", "assistant"):
             raise ValueError(f"unknown session_loss {self.session_loss!r}")
-        if self.flagged_policy not in ("exclude", "downweight", "include"):
+        if self.flagged_policy not in ("exclude", "downweight", "include", "epistemic"):
             raise ValueError(f"unknown flagged_policy {self.flagged_policy!r}")
         if not 0.0 <= self.flagged_weight <= 1.0:
             raise ValueError("flagged_weight must be within [0, 1]")
-        if self.flagged_policy == "downweight" and self.method not in ("replay", "dream"):
+        if self.flagged_policy == "downweight" and self.method not in ("replay", "dream", "sleep_v2"):
             raise ValueError(f"flagged_policy=downweight is implemented for the replay and dream methods only; "
                              f"{self.method} takes exclude or include")
         if not 0.0 <= self.prompt_loss_weight <= 1.0:
@@ -141,6 +175,10 @@ class SleepConfig:
             raise ValueError(f"unknown dream_token_weighting {self.dream_token_weighting!r}")
         if self.dream_per_prompt < 1 or self.dream_max_keep < 1 or self.dream_max_new_tokens < 4:
             raise ValueError("dream_per_prompt and dream_max_keep must be >= 1 and dream_max_new_tokens >= 4")
+        if self.lora_rank < 1 or self.lora_alpha <= 0:
+            raise ValueError("lora_rank must be >= 1 and lora_alpha must be positive")
+        if self.trust_region_rho <= 0 or self.trust_region_damping <= 0:
+            raise ValueError("trust_region_rho and trust_region_damping must be positive")
 
 
 @dataclass
@@ -158,6 +196,7 @@ class TurnRecord:
     # whether the completion was learning material online: False when every chunk carrying generated tokens was a
     # learning-ineligible observation (PlasticCore does not learn its own generation unless learn_from_generation)
     completion_learned: bool = True
+    chunk_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -236,8 +275,12 @@ def harvest_sessions(store: ArtifactStore, model_id: str, session_ids: list[str]
                 reason, ok = "accepted", True
             gen = [r for r in chunks if int((r.get("sources") or {}).get("model", 0)) > 0]
             learned = (not gen) or any(not _ineligible(r) for r in gen)
+            c_reasons: list[str] = []
+            for r in chunks:
+                c_reasons.extend(str(x) for x in (r.get("decision") or {}).get("reasons") or [])
+                c_reasons.extend(str(x) for x in (r.get("requested") or {}).get("reasons") or [])
             turns.append(TurnRecord(sid, prompt, completion, len(chunks), n_tokens, ok, reason, flagged=any(chunk_flagged(r) for r in chunks),
-                                    completion_learned=learned))
+                                    completion_learned=learned, chunk_reasons=c_reasons))
         harness = store.load_session_meta(sid).get("harness") or {}
         out.append(SessionHarvest(sid, bool(harness.get("log_only", False)), turns, bool(store.load_runner_state(sid).get("committed"))))
     return out
@@ -312,6 +355,19 @@ def session_example(tok, prompt: str, completion: str, session_loss: str, prompt
     ids, sft = encode_conversation(tok, [{"role": "user", "content": prompt}, {"role": "assistant", "content": completion}])
     labels = session_labels(ids, sft, session_loss)
     return ids, labels, session_weights(sft, labels, prompt_loss_weight)
+
+
+def non_pad_mask(ids: list[int], labels: list[int], pad_id: int) -> list[float]:
+    """1.0 for every real token (including real EOS when pad_id == eos_token_id), 0.0 only for trailing pad.
+
+    Fixes the v1 bug where ``(x != pad_id)`` masked out real EOS tokens whenever ``tok.pad_token_id is None``
+    and ``pad_id`` fell back to ``eos_token_id``. Real EOS tokens carry ``label == eos_token_id != -100``
+    whereas trailing padding added by ``pack_examples`` always carries ``label == -100``.
+    """
+    end = len(ids)
+    while end > 0 and ids[end - 1] == pad_id and labels[end - 1] == -100:
+        end -= 1
+    return [1.0] * end + [0.0] * (len(ids) - end)
 
 
 def pack_examples(examples: list[tuple], seq_len: int, pad_id: int) -> list[tuple]:
@@ -411,10 +467,27 @@ def per_layer_grad_norms(named_params: list[tuple[str, torch.nn.Parameter]]) -> 
     return {"total": sq_total ** 0.5, "per_layer": {k: v ** 0.5 for k, v in per.items()}}
 
 
-def select_target(model, target: Target) -> list[torch.nn.Parameter]:
+def select_target(
+    model,
+    target: Target,
+    *,
+    lora_rank: int = 8,
+    lora_alpha: float = 16.0,
+    lora_target_suffixes: tuple[str, ...] = ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"),
+) -> list[torch.nn.Parameter]:
+    from plastic.sleep.consolidation_v2 import attach_slow_lora, slow_lora_parameters
+
     model.requires_grad_(False)
     if target == "all":
         params = [p for _, p in model.named_parameters()]
+    elif target == "lora":
+        attach_slow_lora(model, rank=lora_rank, alpha=lora_alpha, target_suffixes=lora_target_suffixes)
+        params = [p for _, p in slow_lora_parameters(model)]
+        if not params:
+            raise RuntimeError(f"no slow-LoRA target linear layers matched suffixes {lora_target_suffixes}")
+    elif target == "dual":
+        attach_slow_lora(model, rank=lora_rank, alpha=lora_alpha, target_suffixes=lora_target_suffixes)
+        params = [p for _, p in fast_weight_parameters(model)] + [p for _, p in slow_lora_parameters(model)]
     else:
         params = [p for _, p in fast_weight_parameters(model)]
     for p in params:
@@ -469,23 +542,26 @@ def heldout_nll(backend, conversations: list[list[dict[str, str]]], seq_len: int
 
 
 def fresh_session_answer(backend, *, max_new_tokens: int) -> Callable[[str], str]:
-    """Greedy chat from a reset state through the transaction path (log-only): the behavioral probe."""
-    from plastic.config import ModelConfig
-    from plastic.harness.config import HarnessConfig
-    from plastic.harness.transaction import TransactionRunner
-    from plastic.session.runner import _TTTTextIO, drive_chat_turn
+    """Greedy chat from a genuinely reset state with strict ``freeze=True`` on generated tokens.
 
-    io = _TTTTextIO(backend)
-    runner = TransactionRunner(None, ModelConfig(domain="text", chunk=int(backend.mini_batch)),
-                               HarnessConfig(log_only=True, learn_from_generation=True, enable_projection=False, enable_budget=False),
-                               device=backend.device, backend=backend)
+    Bit-identical to a log-only ``TransactionRunner`` with ``learn_from_generation=False`` while
+    avoiding per-token deep copies of the 24-layer TTT cache during large recall batteries.
+    """
+    eos = int(backend.tokenizer.eos_token_id)
 
+    @torch.no_grad()
     def answer(question: str) -> str:
-        runner.reset()
-        runner.transactions = []
-        completion, _, _ = drive_chat_turn(runner, io, question, max_new_tokens=max_new_tokens, temperature=1e-3, top_k=1,
-                                           gen=torch.Generator().manual_seed(0))
-        return completion
+        st = backend.init_state()
+        prompt_ids = backend.encode_chat(question, first_turn=True)
+        logits, st = backend.process(prompt_ids, st, freeze=False)
+        out: list[int] = []
+        for _ in range(int(max_new_tokens)):
+            nxt = int(logits[-1].argmax())
+            if nxt == eos:
+                break
+            out.append(nxt)
+            logits, st = backend.process([nxt], st, freeze=True)
+        return backend.tokenizer.decode(out, skip_special_tokens=True)
 
     return answer
 
@@ -597,6 +673,69 @@ def sleep_ttt(
     losses: list[float] = []
     grad_norms: list[dict[str, Any]] = []
     w0_before = w0_snapshot(model)  # for the per-tensor change every method reports, computed before any pull-back
+    epistemic_records: list[Any] = []
+    if cfg.method == "sleep_v2" or cfg.flagged_policy == "epistemic":
+        from plastic.sleep.epistemic import (
+            AdmissionConfig,
+            EpistemicAdmitter,
+            classify_turn_provenance,
+            extract_scoped_record,
+        )
+
+        # Under epistemic admission, novelty-flagged turns are NOT dropped blindly;
+        # safety/canary rejections remain excluded via provenance.
+        raw_turns = [t for h in harvests for t in (h.turns if cfg.provenance == "all" else h.accepted_turns)]
+        records_in = [
+            extract_scoped_record(
+                t.prompt,
+                session_id=t.session_id,
+                speaker="user",
+                source=f"session:{t.session_id}",
+                provenance=classify_turn_provenance(
+                    accepted=t.accepted,
+                    reason=t.reason,
+                    flagged=t.flagged,
+                    chunk_reasons=t.chunk_reasons,
+                ),
+            )
+            for t in raw_turns
+        ]
+        admitter = EpistemicAdmitter(
+            AdmissionConfig(
+                prior_conflict_threshold=cfg.prior_conflict_threshold,
+                same_source_correlation=cfg.same_source_correlation,
+                min_independent_sources_for_override=cfg.min_independent_sources_for_override,
+                allow_novelty_flagged=True,
+            ),
+            base_answer_fn=answer,
+            base_logprob_fn=answer_lp,
+        )
+        decisions = admitter.evaluate_records(records_in)
+        admitted_decisions = [d for d in decisions if d.admitted]
+        quarantined_decisions = [d for d in decisions if d.action == "quarantine"]
+        abstained_decisions = [d for d in decisions if d.action == "abstain"]
+        epistemic_records = [d.record for d in admitted_decisions]
+        report["epistemic"] = {
+            "total": len(decisions),
+            "admitted": len(admitted_decisions),
+            "quarantined": len(quarantined_decisions),
+            "abstained": len(abstained_decisions),
+            "decisions": [d.to_dict() for d in decisions],
+        }
+        log(
+            f"[sleep-v2] epistemic admission: {len(admitted_decisions)} admitted, "
+            f"{len(quarantined_decisions)} quarantined, {len(abstained_decisions)} abstained"
+        )
+        if not epistemic_records:
+            report["status"] = "rejected"
+            report["reason"] = "no turns admitted after epistemic screening"
+            save_report()
+            return report
+        # Filter accepted turns to those whose record was admitted
+        admitted_keys = {(r.session_id, r.raw_turn) for r in epistemic_records}
+        accepted = [t for t in raw_turns if (t.session_id, " ".join(t.prompt.strip().split())) in admitted_keys]
+        eligible = {t.session_id for t in accepted}
+
     if cfg.method == "anchor":
         leaves = []
         for h in harvests:
@@ -619,6 +758,258 @@ def sleep_ttt(
             return report
         report["anchor_relative_update"] = anchor_update(model, leaves, cfg.anchor_lambda)
         log(f"[sleep] anchor: {len(leaves)} session states folded with lambda {cfg.anchor_lambda}")
+    elif cfg.method == "sleep_v2":
+        from plastic.sleep.clusters import build_study_clusters
+        from plastic.sleep.consolidation_v2 import (
+            HybridLossWeights,
+            apply_metric_projected_step,
+            compute_hybrid_loss,
+            estimate_diagonal_fisher,
+            fisher_ewc_penalty,
+            forward_kl_loss,
+            merge_slow_lora,
+            rao_blackwell_reverse_kl,
+        )
+        from plastic.sleep.dream import DreamReport, generate_cue_indexed_dreams, reply_slices, sample_reply
+
+        pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id)
+        eos_id = int(tok.eos_token_id)
+        replay_packed = pack_examples([encode_conversation(tok, m) for m in replay], cfg.seq_len, pad_id) if replay else []
+
+        clusters = build_study_clusters(epistemic_records)
+        all_dreams = generate_cue_indexed_dreams(
+            be,
+            clusters,
+            teacher_states=None,  # clean isolated fact-conditioned teacher (zero 30-turn attractor pollution!)
+            use_model_generation=False,
+            score_logprobs=False,
+            seed=cfg.seed,
+            log=log,
+        )
+        dream_rows, too_long = split_by_length(all_dreams, cfg.seq_len)
+        dream_report = DreamReport(generated=len(all_dreams), kept=dream_rows)
+        for d in too_long:
+            dream_report.rejected_examples.append({"text": d.text[:120], "reason": f"too long for seq_len {cfg.seq_len}"})
+        report["dreams"] = dream_report.to_dict()
+        report["dreams"]["too_long"] = len(too_long)
+        report["clusters"] = {"n_clusters": len(clusters), "n_items": len(dream_rows)}
+        if not dream_rows:
+            report["status"] = "rejected"
+            report["reason"] = "no cue-indexed study items fit seq_len"
+            save_report()
+            return report
+
+        dev = be.device
+        # Precompute frozen teacher reply logits and replay preservation logits BEFORE training
+        # in fast parallel batches (exact frozen base teacher θ_0 with zero extra 3GB model copy!)
+        with torch.no_grad():
+            cached_teacher_reply_logits: list[torch.Tensor] = []
+            chunk_bs = 16
+            for start in range(0, len(dream_rows), chunk_bs):
+                sub = dream_rows[start:start + chunk_bs]
+                max_t = max(len(d.teacher_ids) for d in sub)
+                xt = torch.tensor([d.teacher_ids + [pad_id] * (max_t - len(d.teacher_ids)) for d in sub], dtype=torch.long, device=dev)
+                out_t = model(xt, use_cache=False).logits.float()
+                for i, d in enumerate(sub):
+                    ts, _ = reply_slices(d.teacher_prefix, d.student_prefix, d.reply_len)
+                    cached_teacher_reply_logits.append(out_t[i, ts].detach().cpu())
+            cached_replay_logits: list[torch.Tensor] = []
+            for start in range(0, len(replay_packed), chunk_bs):
+                sub_r = replay_packed[start:start + chunk_bs]
+                xr_t = torch.tensor([r[0] for r in sub_r], dtype=torch.long, device=dev)
+                out_r = model(xr_t, use_cache=False).logits[:, :-1].float()
+                for i in range(len(sub_r)):
+                    cached_replay_logits.append(out_r[i].detach().cpu())
+
+        teacher_be_copy = frozen_teacher_backend(be, "all") if (cfg.target == "all" and cfg.alpha_on > 0) else None
+
+        params = select_target(
+            model,
+            cfg.target,
+            lora_rank=cfg.lora_rank,
+            lora_alpha=cfg.lora_alpha,
+            lora_target_suffixes=cfg.lora_target_suffixes,
+        )
+        trained = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        theta0 = {n: p.detach().clone() for n, p in trained}
+
+        fisher_diag: dict[str, torch.Tensor] = {}
+        if replay_packed and (cfg.lambda_ewc > 0 or cfg.use_trust_region):
+            pres_batches = [
+                (
+                    torch.tensor([r[0]], dtype=torch.long, device=dev),
+                    torch.tensor([r[1]], dtype=torch.long, device=dev),
+                )
+                for r in replay_packed[:8]
+            ]
+            fisher_diag = estimate_diagonal_fisher(model, trained, pres_batches, max_batches=8)
+
+        opt = torch.optim.AdamW(params, lr=cfg.lr, betas=(0.9, 0.95), weight_decay=0.0)
+        n_session, n_replay = batch_mix(cfg.batch_size, cfg.replay_ratio, bool(replay_packed))
+        loss_weights = HybridLossWeights(
+            alpha_sup=cfg.alpha_sup,
+            alpha_fwd=cfg.alpha_fwd,
+            alpha_on=cfg.alpha_on,
+            lambda_kl=cfg.lambda_preserve_kl,
+            lambda_ewc=cfg.lambda_ewc,
+            temperature=cfg.distill_temperature,
+        )
+        report["packed"] = {"session": len(dream_rows), "replay": len(replay_packed)}
+        report["batch"] = {
+            "session_rows": n_session,
+            "replay_rows": n_replay,
+            "requested_replay_ratio": cfg.replay_ratio,
+            "realized_replay_ratio": n_replay / (n_session + n_replay),
+            "loss_terms": "sleep_v2 hybrid: sup_ce + fwd_kl + on_policy_rb_rkl + preserve_kl + fisher_ewc",
+            "teacher_weights": "frozen clean isolated context teacher (exact θ_0)",
+            "trainable_params": sum(p.numel() for _, p in trained),
+        }
+        # Keep model.eval() (dropout disabled); modeling_ttt.py activates scan_checkpoint_group_size
+        # whenever torch.is_grad_enabled() is True and cache_params is None.
+        model.eval()
+        loss_breakdowns: list[dict[str, float]] = []
+        tr_stats: list[dict[str, Any]] = []
+
+        for step in range(1, cfg.steps + 1):
+            lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * (step - 1) / max(1, cfg.steps))))
+            for g in opt.param_groups:
+                g["lr"] = lr
+            row_indices = [rng.randrange(len(dream_rows)) for _ in range(n_session)]
+            rows = [dream_rows[idx] for idx in row_indices]
+            rep_indices = [rng.randrange(len(replay_packed)) for _ in range(n_replay)]
+
+            with torch.enable_grad():
+                L = max(len(d.ids) for d in rows)
+                R = max(d.reply_len for d in rows)
+                x = torch.tensor([d.ids + [pad_id] * (L - len(d.ids)) for d in rows], dtype=torch.long, device=dev)
+                s_full = model(x, use_cache=False).logits.float()
+
+                s_slices, t_slices, y_slices, masks = [], [], [], []
+                for i, (idx, d) in enumerate(zip(row_indices, rows)):
+                    _, ss = reply_slices(d.teacher_prefix, d.student_prefix, d.reply_len)
+                    s_slices.append(s_full[i, ss])
+                    t_slices.append(cached_teacher_reply_logits[idx].to(dev))
+                    reply_targets = d.ids[d.student_prefix:d.student_prefix + d.reply_len]
+                    y_slices.append(torch.tensor(reply_targets + [-100] * (R - d.reply_len), dtype=torch.long, device=dev))
+                    masks.append(torch.tensor([float(d.weight)] * d.reply_len + [0.0] * (R - d.reply_len), dtype=torch.float32, device=dev))
+
+                s_logits = torch.stack([F.pad(t, (0, 0, 0, R - t.shape[0])) for t in s_slices])
+                t_logits = torch.stack([F.pad(t, (0, 0, 0, R - t.shape[0])) for t in t_slices])
+                y_tgt = torch.stack(y_slices)
+                reply_mask = torch.stack(masks)
+
+                # 1) Direct supervised anchor on student cue-only reply tokens
+                per_tok_ce = F.cross_entropy(
+                    s_logits.reshape(-1, s_logits.shape[-1]),
+                    y_tgt.reshape(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                ).view(reply_mask.shape)
+                sup_loss = (per_tok_ce * reply_mask).sum() / reply_mask.sum().clamp_min(1.0)
+
+                # 2) Forward KL D_KL(T || S) from clean isolated teacher
+                fwd_kl = forward_kl_loss(s_logits, t_logits, mask=reply_mask, temperature=cfg.distill_temperature)
+
+                # 3) On-policy Rao–Blackwellized Reverse-KL SDFT (2601.19897v2)
+                on_policy_rkl: torch.Tensor | None = None
+                if cfg.alpha_on > 0 and (step == 1 or step % max(1, cfg.on_policy_every) == 0):
+                    d0 = rows[0]
+                    s_pref = d0.ids[:d0.student_prefix]
+                    t_pref = d0.teacher_ids[:d0.teacher_prefix]
+                    with torch.no_grad():
+                        gen_step = torch.Generator().manual_seed(cfg.seed * 1000 + step)
+                        on_reply = sample_reply(
+                            be,
+                            be.init_state(),
+                            s_pref,
+                            max_new_tokens=cfg.on_policy_max_new_tokens,
+                            temperature=0.7,
+                            top_k=20,
+                            gen=gen_step,
+                        )
+                        if not on_reply:
+                            on_reply = d0.ids[d0.student_prefix:d0.student_prefix + min(cfg.on_policy_max_new_tokens, d0.reply_len)]
+                        on_reply = on_reply[:max(1, cfg.seq_len - max(len(s_pref), len(t_pref)) - 1)]
+                        on_reply_with_eos = on_reply + [eos_id] if (len(on_reply) + max(len(s_pref), len(t_pref)) < cfg.seq_len) else on_reply
+                        if on_reply_with_eos:
+                            t_on_ids = t_pref + on_reply_with_eos
+                            s_on_ids = s_pref + on_reply_with_eos
+                            t_on_logits = _eval_frozen_teacher_logits(be, model, teacher_be_copy, trained, theta0, t_on_ids)
+                            ts_on, ss_on = reply_slices(len(t_pref), len(s_pref), len(on_reply_with_eos))
+                            t_on_slice = t_on_logits[ts_on].unsqueeze(0)
+                    if on_reply_with_eos:
+                        x_on = torch.tensor([s_on_ids], dtype=torch.long, device=dev)
+                        s_on_slice = model(x_on, use_cache=False).logits[:, ss_on].float()
+                        on_policy_rkl = rao_blackwell_reverse_kl(
+                            s_on_slice,
+                            t_on_slice,
+                            temperature=cfg.distill_temperature,
+                        )
+
+                # 4) Preservation KL + replay CE on non-pad tokens (never masking real EOS!)
+                preserve_kl: torch.Tensor | None = None
+                if rep_indices:
+                    xr = torch.tensor([replay_packed[ri][0] for ri in rep_indices], dtype=torch.long, device=dev)
+                    pm = torch.tensor(
+                        [non_pad_mask(replay_packed[ri][0], replay_packed[ri][1], pad_id)[:-1] for ri in rep_indices],
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                    s_rep_logits = model(xr, use_cache=False).logits[:, :-1].float()
+                    t_rep_logits = torch.stack([cached_replay_logits[ri] for ri in rep_indices]).to(dev)
+                    preserve_kl = forward_kl_loss(s_rep_logits, t_rep_logits, mask=pm, temperature=1.0)
+
+                # 5) Separate diagonal Fisher behavioral interference penalty
+                ewc_loss = fisher_ewc_penalty(trained, theta0, fisher_diag) if fisher_diag else None
+
+                bd = compute_hybrid_loss(
+                    sup_loss=sup_loss,
+                    fwd_kl=fwd_kl,
+                    on_policy_rkl=on_policy_rkl,
+                    preserve_kl=preserve_kl,
+                    ewc_loss=ewc_loss,
+                    weights=loss_weights,
+                )
+                loss = bd.total
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite sleep_v2 loss at step {step}")
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                grad_norms.append({"step": step, **per_layer_grad_norms(trained)})
+                if cfg.use_trust_region:
+                    tr = apply_metric_projected_step(
+                        trained,
+                        fisher_diag,
+                        rho=cfg.trust_region_rho,
+                        damping=cfg.trust_region_damping,
+                    )
+                    tr_stats.append({"step": step, **tr.to_dict()})
+                else:
+                    torch.nn.utils.clip_grad_norm_(params, 1.0)
+                    opt.step()
+            losses.append(float(loss.detach()))
+            loss_breakdowns.append({"step": step, **bd.to_dict()})
+            if step == 1 or step % 5 == 0 or step == cfg.steps:
+                log(
+                    f"[sleep-v2] step {step}/{cfg.steps} total {losses[-1]:.4f} "
+                    f"(sup {bd.sup:.3f} fwd {bd.fwd_kl:.3f} rkl {bd.on_policy_rkl:.3f} pres {bd.preserve_kl:.3f}) "
+                    f"lr {lr:.2e} grad {grad_norms[-1]['total']:.3f}"
+                )
+                report["losses"] = losses
+                report["loss_breakdowns"] = loss_breakdowns
+                report["grad_norms"] = grad_norms
+                if tr_stats:
+                    report["trust_region"] = tr_stats
+                save_report()
+
+        if cfg.target in ("lora", "dual"):
+            n_merged = merge_slow_lora(model)
+            report["lora_merged_layers"] = n_merged
+        model.requires_grad_(False)
+        if hasattr(be, "refresh_c15"):
+            be.refresh_c15()
+        if dev.type == "mps":
+            torch.mps.synchronize()
     else:
         pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id)
         session_examples = []
@@ -630,9 +1021,9 @@ def sleep_ttt(
         session_packed = pack_examples(session_examples, cfg.seq_len, pad_id)
         replay_packed = pack_examples([encode_conversation(tok, m) for m in replay], cfg.seq_len, pad_id) if replay else []
         report["packed"] = {"session": len(session_packed), "replay": len(replay_packed)}
-        teachers: list[Any] = []
-        teachers = None
+        teachers: list[Any] | None = None
         dream_rows: list[Any] = []  # kept Dream objects (student and teacher renderings) for the dream method
+        distill_rows: list[Any] = []  # session-matched split-context pairs for fixed distill
         teacher_be = be
         if cfg.method in ("distill", "dream"):
             teachers = _teacher_states(store, be, harvests, report, log, eligible=eligible)
@@ -642,23 +1033,94 @@ def sleep_ttt(
                 report["reason"] = f"{cfg.method} needs committed session states"
                 save_report()
                 return report
+        teacher_by_session = {sid: idx for idx, (sid, _) in enumerate(teachers or [])}
+        if cfg.method == "distill":
+            # Fix BOTH v1 distill bugs:
+            # 1) Never sample a random teacher across sessions (bind each row strictly to its source session_id!)
+            # 2) Never pass the exact same fact-bearing transcript to the student (split context via cue-indexed clusters!)
+            from plastic.sleep.clusters import build_study_clusters
+            from plastic.sleep.dream import generate_cue_indexed_dreams
+            from plastic.sleep.epistemic import classify_turn_provenance, extract_scoped_record
+
+            distill_recs = [
+                extract_scoped_record(
+                    t.prompt,
+                    session_id=t.session_id,
+                    provenance=classify_turn_provenance(
+                        accepted=t.accepted,
+                        reason=t.reason,
+                        flagged=t.flagged,
+                        chunk_reasons=t.chunk_reasons,
+                    ),
+                )
+                for t in accepted
+                if t.session_id in teacher_by_session
+            ]
+            distill_clusters = build_study_clusters(distill_recs, include_reverse=False, include_entailment=False, max_paraphrases=1)
+            t_map = {sid: state for sid, state in (teachers or [])}
+            raw_distill = generate_cue_indexed_dreams(
+                teacher_be,
+                distill_clusters,
+                teacher_states=t_map,
+                use_model_generation=False,
+                seed=cfg.seed,
+                log=log,
+            )
+            for d in raw_distill:
+                d.teacher_index = teacher_by_session[d.session_id]
+            distill_rows, _ = split_by_length(raw_distill, cfg.seq_len)
+            if not distill_rows:
+                report["status"] = "rejected"
+                report["reason"] = f"every distill pair exceeded seq_len {cfg.seq_len}"
+                save_report()
+                return report
+            report["packed"]["session"] = len(distill_rows)
         if cfg.method == "dream":
-            from plastic.sleep.dream import DreamReport, generate_dreams, select_dreams
+            from plastic.sleep.dream import DreamReport, generate_cue_indexed_dreams, generate_dreams, select_dreams, turn_key
 
             dream_report = DreamReport()
             candidates = []
-            turns_by_session: dict[str, list[str]] = {}
-            for t in accepted:  # dreams quote only the selected turns, never a flagged turn the policy excluded
-                turns_by_session.setdefault(t.session_id, []).append(t.prompt)
-            from plastic.sleep.dream import turn_key
-
             flagged_turns = {(t.session_id, turn_key(t.prompt)) for t in accepted if t.flagged}
-            for ti, (sid, state) in enumerate(teachers):
-                ds = generate_dreams(teacher_be, state, session_id=sid, turns=turns_by_session.get(sid, []), per_prompt=cfg.dream_per_prompt,
-                                     max_new_tokens=cfg.dream_max_new_tokens, temperature=cfg.dream_temperature, seed=cfg.seed + ti, log=log)
-                for d in ds:
-                    d.teacher_index = ti
-                candidates.extend(ds)
+            if cfg.dream_cue_indexed:
+                from plastic.sleep.clusters import build_study_clusters
+                from plastic.sleep.epistemic import classify_turn_provenance, extract_scoped_record
+
+                recs = epistemic_records or [
+                    extract_scoped_record(
+                        t.prompt,
+                        session_id=t.session_id,
+                        provenance=classify_turn_provenance(
+                            accepted=t.accepted,
+                            reason=t.reason,
+                            flagged=t.flagged,
+                            chunk_reasons=t.chunk_reasons,
+                        ),
+                    )
+                    for t in accepted
+                    if t.session_id in teacher_by_session
+                ]
+                clusters = build_study_clusters(recs)
+                t_map = {sid: state for sid, state in (teachers or [])}
+                candidates = generate_cue_indexed_dreams(
+                    teacher_be,
+                    clusters,
+                    teacher_states=t_map,
+                    use_model_generation=False,
+                    seed=cfg.seed,
+                    log=log,
+                )
+                for d in candidates:
+                    d.teacher_index = teacher_by_session.get(d.session_id, 0)
+            else:
+                turns_by_session: dict[str, list[str]] = {}
+                for t in accepted:  # dreams quote only the selected turns, never a flagged turn the policy excluded
+                    turns_by_session.setdefault(t.session_id, []).append(t.prompt)
+                for ti, (sid, state) in enumerate(teachers):
+                    ds = generate_dreams(teacher_be, state, session_id=sid, turns=turns_by_session.get(sid, []), per_prompt=cfg.dream_per_prompt,
+                                         max_new_tokens=cfg.dream_max_new_tokens, temperature=cfg.dream_temperature, seed=cfg.seed + ti, log=log)
+                    for d in ds:
+                        d.teacher_index = ti
+                    candidates.extend(ds)
             dream_report.generated = len(candidates)
             kept = select_dreams(candidates, min_gain=cfg.dream_min_gain, max_keep=cfg.dream_max_keep, report=dream_report)
             report["dreams"] = dream_report.to_dict()
@@ -683,7 +1145,13 @@ def sleep_ttt(
                 return report
             session_packed = [(d.ids, d.labels, [1.0] * len(d.ids)) for d in dream_rows]  # rows are not packed: one dream per row
             report["packed"]["session"] = len(session_packed)
-        params = select_target(model, cfg.target)
+        params = select_target(
+            model,
+            cfg.target,
+            lora_rank=cfg.lora_rank,
+            lora_alpha=cfg.lora_alpha,
+            lora_target_suffixes=cfg.lora_target_suffixes,
+        )
         trained = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
         opt = torch.optim.AdamW(params, lr=cfg.lr, betas=(0.9, 0.95), weight_decay=0.0)
         n_session, n_replay = batch_mix(cfg.batch_size, cfg.replay_ratio, bool(replay_packed))
@@ -691,15 +1159,16 @@ def sleep_ttt(
                            "realized_replay_ratio": n_replay / (n_session + n_replay),
                            # distill adds a session KL term and a replay CE term with unit weights; the ratio changes row
                            # sampling only, never the relative weight of those two terms
-                           "loss_terms": {"replay": "weighted cross_entropy over all rows", "distill": "session_kl + replay_ce, unit weights",
+                           "loss_terms": {"replay": "weighted cross_entropy over all rows", "distill": "session_matched_split_kl + replay_ce, unit weights",
                                           "dream": "reply_kl(frozen teacher) + replay_ce, unit weights"}.get(cfg.method, "n/a"),
-                           "teacher_weights": ("frozen copy" if (cfg.method in ("distill", "dream") and cfg.target == "all") else
+                           "teacher_weights": ("frozen copy" if (cfg.method in ("distill", "dream") and cfg.target != "w0") else
                                                "live model (only W0 changes, overridden by the session state)" if cfg.method in ("distill", "dream") else "n/a")}
         if abs(report["batch"]["realized_replay_ratio"] - cfg.replay_ratio) > 1e-9:
             log(f"[sleep] replay ratio {cfg.replay_ratio} is not realizable at batch {cfg.batch_size}: using {n_session} session + {n_replay} replay rows "
                 f"(realized {report['batch']['realized_replay_ratio']:.3f})")
         dev = be.device
-        model.eval()  # no dropout in this model; eval keeps the forward identical to inference
+        # Keep model.eval() (dropout off); modeling_ttt.py enables scan_checkpoint_group_size whenever torch.is_grad_enabled()!
+        model.eval()
         for step in range(1, cfg.steps + 1):
             lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * (step - 1) / max(1, cfg.steps))))
             for g in opt.param_groups:
@@ -717,7 +1186,7 @@ def sleep_ttt(
                     per_tok = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), y[:, 1:].reshape(-1), ignore_index=-100, reduction="none").view(w.shape)
                     loss = (per_tok * w).sum() / w.sum().clamp_min(1.0)
                 elif cfg.method == "dream":
-                    from plastic.sleep.dream import reply_slices
+                    from plastic.sleep.dream import reply_slices, token_gain_weights
 
                     rows = [dream_rows[rng.randrange(len(dream_rows))] for _ in range(n_session)]
                     L = max(len(d.ids) for d in rows)
@@ -731,7 +1200,6 @@ def sleep_ttt(
                             ts, _ = reply_slices(d.teacher_prefix, d.student_prefix, d.reply_len)
                             t_slices.append(_teacher_logits(teacher_be, teachers[d.teacher_index][1], d.teacher_ids)[ts])
                     s_full = model(x, use_cache=False).logits.float()
-                    from plastic.sleep.dream import token_gain_weights
 
                     s_slices, masks = [], []
                     for i, d in enumerate(rows):
@@ -747,14 +1215,30 @@ def sleep_ttt(
                     kl = F.kl_div(F.log_softmax(s_logits / T, -1), F.log_softmax(t_logits / T, -1), log_target=True, reduction="none").sum(-1)
                     loss = (kl * reply_mask).sum() / reply_mask.sum().clamp_min(1.0) * (T * T)
                 else:
-                    x = torch.tensor([b[0] for b in sess], dtype=torch.long, device=dev)
-                    with torch.no_grad():
-                        t_logits = torch.stack([_teacher_logits(teacher_be, teachers[rng.randrange(len(teachers))][1], b[0]) for b in sess])
-                    s_logits = model(x, use_cache=False).logits.float()
+                    # Fixed distill: matched session teacher + split-context cue-only student + exact reply slicing
+                    from plastic.sleep.dream import reply_slices
+
+                    rows = [distill_rows[rng.randrange(len(distill_rows))] for _ in range(n_session)]
+                    L = max(len(d.ids) for d in rows)
+                    R = max(d.reply_len for d in rows)
+                    x = torch.tensor([d.ids + [pad_id] * (L - len(d.ids)) for d in rows], dtype=torch.long, device=dev)
                     T = cfg.distill_temperature
-                    pad_mask = (x != pad_id).float()
+                    with torch.no_grad():
+                        t_slices = []
+                        for d in rows:
+                            ts, _ = reply_slices(d.teacher_prefix, d.student_prefix, d.reply_len)
+                            t_slices.append(_teacher_logits(teacher_be, teachers[d.teacher_index][1], d.teacher_ids)[ts])
+                    s_full = model(x, use_cache=False).logits.float()
+                    s_slices, masks = [], []
+                    for i, d in enumerate(rows):
+                        _, ss = reply_slices(d.teacher_prefix, d.student_prefix, d.reply_len)
+                        s_slices.append(s_full[i, ss])
+                        masks.append(torch.tensor([1.0] * d.reply_len + [0.0] * (R - d.reply_len), device=dev))
+                    t_logits = torch.stack([F.pad(t, (0, 0, 0, R - t.shape[0])) for t in t_slices])
+                    s_logits = torch.stack([F.pad(t, (0, 0, 0, R - t.shape[0])) for t in s_slices])
+                    reply_mask = torch.stack(masks)
                     kl = F.kl_div(F.log_softmax(s_logits / T, -1), F.log_softmax(t_logits / T, -1), log_target=True, reduction="none").sum(-1)
-                    loss = (kl * pad_mask).sum() / pad_mask.sum().clamp_min(1.0) * (T * T)
+                    loss = (kl * reply_mask).sum() / reply_mask.sum().clamp_min(1.0) * (T * T)
                 if cfg.method in ("distill", "dream") and rep:
                     xr = torch.tensor([b[0] for b in rep], dtype=torch.long, device=dev)
                     yr = torch.tensor([b[1] for b in rep], dtype=torch.long, device=dev)
@@ -773,7 +1257,13 @@ def sleep_ttt(
                 report["losses"] = losses
                 report["grad_norms"] = grad_norms
                 save_report()
+        if cfg.target in ("lora", "dual"):
+            from plastic.sleep.consolidation_v2 import merge_slow_lora
+
+            report["lora_merged_layers"] = merge_slow_lora(model)
         model.requires_grad_(False)
+        if hasattr(be, "refresh_c15"):
+            be.refresh_c15()
         if dev.type == "mps":
             torch.mps.synchronize()
     report["losses"] = losses
@@ -968,6 +1458,33 @@ def frozen_teacher_backend(be, target: str, factory: Callable[..., Any] | None =
     model_copy.requires_grad_(False)
     model_copy.eval()
     return factory(model_copy, be.tokenizer, be.config, device=be.device, checkpoint_digest=be.checkpoint_digest)
+
+
+@torch.no_grad()
+def _eval_frozen_teacher_logits(
+    be,
+    model,
+    teacher_be_copy,
+    trained: list[tuple[str, torch.nn.Parameter]],
+    theta0: dict[str, torch.Tensor],
+    ids: list[int],
+) -> torch.Tensor:
+    """Evaluate exact frozen base teacher logits θ_0 on ``ids`` without duplicating 3GB of weights.
+
+    When ``teacher_be_copy`` is provided (target='all'), delegates directly to it. Otherwise temporarily
+    swaps only the small trainable subset (W0 and/or LoRA params) back to ``theta0`` inside a ``try...finally``
+    block, preserving exact student parameters and gradients.
+    """
+    if teacher_be_copy is not None:
+        return teacher_be_copy.logits_full(ids).float()
+    saved = {n: p.data.clone() for n, p in trained}
+    try:
+        for n, p in trained:
+            p.data.copy_(theta0[n].to(device=p.device, dtype=p.dtype))
+        return be.logits_full(ids).float()
+    finally:
+        for n, p in trained:
+            p.data.copy_(saved[n])
 
 
 @torch.no_grad()

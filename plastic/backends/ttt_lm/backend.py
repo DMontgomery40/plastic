@@ -185,7 +185,8 @@ class TTTState:
 
 
 class TTTBackend:
-    def __init__(self, model, tokenizer, config, *, device: torch.device, checkpoint_digest: str | None = None) -> None:
+    def __init__(self, model, tokenizer, config, *, device: torch.device, checkpoint_digest: str | None = None,
+                 freeze_generation: bool = True) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.config = config
@@ -194,10 +195,33 @@ class TTTBackend:
         self.vocab_size = int(config.vocab_size)
         self.checkpoint_digest = checkpoint_digest
         self.mini_batch = int(config.mini_batch_size)
+        self.freeze_generation = bool(freeze_generation)
         self._lock = threading.Lock()
+        self._c15_override: list[Tensor] | None = None
         # the learned step scale of the LAST mini-batch position, per layer: the factor that commits G into W
-        self._c15 = [torch.clamp_min(layer.seq_modeling_block.token_idx + layer.seq_modeling_block.learnable_token_idx, 0.0)[-1].detach()
-                     for layer in model.model.layers]
+        self.refresh_c15()
+
+    def _compute_c15(self) -> list[Tensor]:
+        return [
+            torch.clamp_min(layer.seq_modeling_block.token_idx + layer.seq_modeling_block.learnable_token_idx, 0.0)[-1].detach()
+            for layer in self.model.model.layers
+        ]
+
+    def refresh_c15(self) -> list[Tensor]:
+        """Recompute cached last-position mini-batch step scales after slow-weight updates (e.g. target='all')."""
+        self._c15_override = None
+        self._c15_cache = self._compute_c15()
+        return self._c15_cache
+
+    @property
+    def _c15(self) -> list[Tensor]:
+        if self._c15_override is not None:
+            return self._c15_override
+        return self._compute_c15()
+
+    @_c15.setter
+    def _c15(self, value: list[Tensor]) -> None:
+        self._c15_override = value
 
     # ------------------------------------------------------------------ identity / signals
     def signal_names(self) -> tuple[str, ...]:
@@ -205,14 +229,17 @@ class TTTBackend:
         return ("chunk_loss", "surprise_mean", "log_delta_norm", "log_write_norm")
 
     def writes_for_source(self, source: str) -> bool:
-        # like Qwen's recurrent state, the fast weights are the model's only cross-mini-batch context:
-        # generated tokens write to them natively and must be accounted
+        """Generated assistant tokens are frozen by default (``freeze=True``) unless the harness sets
+        ``learn_from_generation=True`` (or ``freeze_generation=False``), preventing the multi-turn
+        self-reinforcing assistant-write attractor while advancing causal conv state."""
+        if source == "model" and self.freeze_generation:
+            return False
         return True
 
     # ------------------------------------------------------------------ loading
     @classmethod
     def load(cls, checkpoint_dir: str, *, device: str | torch.device = "cpu", dtype: torch.dtype = torch.float32,
-             scan_checkpoint_groups: int = 0) -> "TTTBackend":
+             scan_checkpoint_groups: int = 0, freeze_generation: bool = True) -> "TTTBackend":
         from transformers import AutoTokenizer
 
         model, cfg = load_ttt_model(checkpoint_dir, dtype=dtype, scan_checkpoint_groups=scan_checkpoint_groups)
@@ -221,7 +248,8 @@ class TTTBackend:
         dev = torch.device(device)
         model.to(dev)
         tok = AutoTokenizer.from_pretrained(str(checkpoint_dir))
-        return cls(model, tok, cfg, device=dev, checkpoint_digest=_checkpoint_digest(checkpoint_dir))
+        return cls(model, tok, cfg, device=dev, checkpoint_digest=_checkpoint_digest(checkpoint_dir),
+                   freeze_generation=freeze_generation)
 
     # ------------------------------------------------------------------ tokenization
     def encode(self, text: str) -> list[int]:
@@ -233,7 +261,7 @@ class TTTBackend:
 
     # ------------------------------------------------------------------ state lifecycle
     def init_state(self) -> TTTState:
-        with self._lock:
+        with self._lock, torch.no_grad():
             return TTTState(M.TTTCache(self.model.model, 1))
 
     def position(self, state: TTTState) -> int:

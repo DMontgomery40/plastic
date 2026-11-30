@@ -147,7 +147,7 @@ describe('Sleep observatory: runs', () => {
     render(<ObservatoryScreen />);
     fireEvent.click(await screen.findByRole('button', { name: /sleep_controls_step100_all40/ }));
     await screen.findByRole('heading', { name: 'sleep_controls_step100_all40' });
-    await waitFor(() => expect(window.location.hash).toBe('#sleep/runs/sleep_controls_step100_all40'));
+    await waitFor(() => expect(window.location.hash).toBe('#archive/runs/sleep_controls_step100_all40'));
     const img = await screen.findByRole('img', { name: /largest identical-reply share: value 0\.467, limit 0\.250, not in force/ });
     const armPanel = img.closest('section')!;
     expect(within(armPanel).getAllByText('Committed').length).toBeGreaterThan(0);

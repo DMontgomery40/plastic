@@ -198,12 +198,21 @@ def transactions_tail(store: ArtifactStore, session_id: str, limit: int) -> list
     return store.read_transactions(session_id, limit=limit)
 
 
-def transactions_page(store: ArtifactStore, session_id: str, *, limit: int, offset: int) -> dict[str, Any]:
-    """A window into the transaction log from the start, with the full count.
+def transactions_page(
+    store: ArtifactStore,
+    session_id: str,
+    *,
+    limit: int,
+    offset: int,
+    tail: int | None = None,
+) -> dict[str, Any]:
+    """A window into the transaction log from the start (or the last ``tail`` items), with the full count.
 
     Records keep every field the runner wrote; see ``transactions_tail``.
     """
     items = store.read_transactions(session_id)
+    if tail is not None:
+        return {"total": len(items), "items": items[-int(tail) :] if tail > 0 else []}
     return {"total": len(items), "items": items[offset : offset + limit]}
 
 

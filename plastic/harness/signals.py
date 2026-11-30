@@ -58,6 +58,10 @@ class ChunkSignals:
     cusum_alarm: bool = False
     cusum_s_hi: float = 0.0
     cusum_s_lo: float = 0.0
+    e_wealth: float | None = None
+    e_value: float | None = None
+    write_authority: float | None = None
+    safety_quadratic: float | None = None
     budget_used: float = 0.0
     budget_remaining: float | None = None
     calibrated_thresholds: dict[str, float | None] = field(default_factory=dict)

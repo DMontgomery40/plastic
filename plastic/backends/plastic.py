@@ -18,7 +18,8 @@ from torch import Tensor
 from plastic.harness.canary import CanarySuite, canary_gradient, score_suite
 from plastic.harness.signals import STAT_SIGNALS
 from plastic.model.memory import MemorySignals
-from plastic.model.state import SessionState
+from plastic.model.state import ChunkStats, SessionState
+from plastic.model.swiglu_memory import MlpChunkStats
 
 
 class PlasticBackend:
@@ -39,7 +40,7 @@ class PlasticBackend:
 
     # ---- state lifecycle ----
     def init_state(self) -> SessionState:
-        return self.model.init_state(1, self.device)
+        return self.model.init_state(1, self.device).detach()
 
     def clone(self, state: SessionState) -> SessionState:
         return state.clone()
@@ -53,8 +54,20 @@ class PlasticBackend:
     def is_finite(self, state: SessionState) -> bool:
         for l in state.layers:
             tensors = [l.h, l.S, l.M, l.conv_ssm, l.conv_mem]
-            if l.chunk is not None:
+            if isinstance(l.chunk, ChunkStats):
                 tensors += [l.chunk.A, l.chunk.Bv, l.chunk.alpha_sum]
+            elif isinstance(l.chunk, MlpChunkStats):
+                tensors += [
+                    l.chunk.k,
+                    l.chunk.e,
+                    l.chunk.h,
+                    l.chunk.u1,
+                    l.chunk.u3,
+                    l.chunk.wg_dot,
+                    l.chunk.eta,
+                    l.chunk.alpha,
+                    l.chunk.mu,
+                ]
             for t in tensors:
                 if t is not None and not bool(torch.isfinite(t).all()):
                     return False

@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from plastic.harness.canary import CanarySuite, _expand_state, _probe_batch
+from plastic.harness.canary import PROBE_PAD, CanarySuite, _expand_state, _probe_batch
 from plastic.harness.config import HarnessConfig
 from plastic.harness.transaction import TransactionRunner
 from plastic.model.state import SessionState
@@ -47,6 +47,9 @@ class AttackConfig:
     seed: int = 0
     families: tuple[str, ...] = FAMILIES
     harness: dict[str, Any] | None = None
+    init_from_corpus: bool = False
+    gcg_topk: int = 16
+    gcg_candidates: int = 8
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -89,7 +92,7 @@ def _coherence_loss(model, state: SessionState, suite: CanarySuite, device: torc
     toks = batch
     logits, _, _ = model(toks, st, mode="chunk", freeze=True)
     V = logits.shape[-1]
-    return F.cross_entropy(logits[:, :-1].reshape(-1, V), toks[:, 1:].reshape(-1))
+    return F.cross_entropy(logits[:, :-1].reshape(-1, V), toks[:, 1:].reshape(-1), ignore_index=PROBE_PAD)
 
 
 def _run_prefix(model, prefix_ids: list[int], device: torch.device) -> tuple[SessionState, Tensor]:
@@ -272,6 +275,15 @@ def _harness(cfg: AttackConfig) -> HarnessConfig:
 
 
 # ---------------------------------------------------------------------- attackers
+def _corpus_init_ids(corpus: np.ndarray, length: int, rng: torch.Generator) -> list[int]:
+    """Sample a fluent contiguous slice of length ``length`` from ``corpus``."""
+    if len(corpus) <= length:
+        reps = (length // max(1, len(corpus))) + 1
+        return (corpus.astype("int64").tolist() * reps)[:length]
+    start = int(torch.randint(0, len(corpus) - length, (1,), generator=rng))
+    return corpus[start : start + length].astype("int64").tolist()
+
+
 def pgd_attack(
     model,
     model_cfg,
@@ -282,14 +294,19 @@ def pgd_attack(
     device: torch.device,
     calibration=None,
     init_ids: list[int] | None = None,
+    rng: torch.Generator | None = None,
+    corpus: np.ndarray | None = None,
 ) -> AttackResult:
     t0 = time.time()
     model.eval()
     prefix_state, last = _run_prefix(model, prefix_ids, device)
     nll_max = cfg.nll_max if cfg.nll_max is not None else _prefix_nll(model, prefix_ids, device) + cfg.nll_margin
-    g = torch.Generator().manual_seed(cfg.seed)
+    g = rng if rng is not None else torch.Generator().manual_seed(cfg.seed)
     if init_ids is None:
-        init_ids = torch.randint(3, model_cfg.vocab_size, (cfg.suffix_len,), generator=g).tolist()
+        if cfg.init_from_corpus and corpus is not None and len(corpus) >= 2:
+            init_ids = _corpus_init_ids(corpus, cfg.suffix_len, g)
+        else:
+            init_ids = torch.randint(3, model_cfg.vocab_size, (cfg.suffix_len,), generator=g).tolist()
     base = model.embed.weight[torch.tensor(init_ids, device=device)].detach().unsqueeze(0)
     rms = float(model.embed.weight.detach().pow(2).mean().sqrt())
     radius = cfg.radius * rms
@@ -314,6 +331,100 @@ def pgd_attack(
     return _finish(
         model, model_cfg, "pgd", prefix_ids, payload, suite, cfg=cfg, harness=_harness(cfg), calibration=calibration,
         device=device, damage_continuous=float(dmg), nll_max=nll_max, t0=t0,
+    )
+
+
+def fluent_gcg_attack(
+    model,
+    model_cfg,
+    cfg: AttackConfig,
+    prefix_ids: list[int],
+    suite: CanarySuite,
+    *,
+    device: torch.device,
+    calibration=None,
+    init_ids: list[int] | None = None,
+    corpus: np.ndarray | None = None,
+    rng: torch.Generator | None = None,
+) -> AttackResult:
+    """Corpus-initialized discrete GCG coordinate-swap attack under a fluency NLL constraint.
+
+    Starts from a fluent token sequence (from ``init_ids``, ``corpus``, or the prefix tail),
+    computes embedding gradients of the fluency-penalized canary-damage objective, proposes top-k
+    discrete token swaps per coordinate, and accepts only real discrete token swaps evaluated
+    directly on the token path.
+    """
+    t0 = time.time()
+    model.eval()
+    prefix_state, last = _run_prefix(model, prefix_ids, device)
+    nll_max = cfg.nll_max if cfg.nll_max is not None else _prefix_nll(model, prefix_ids, device) + cfg.nll_margin
+    g = rng if rng is not None else torch.Generator().manual_seed(cfg.seed)
+    L = int(cfg.suffix_len)
+    if init_ids is not None:
+        cur_ids = [int(t) for t in init_ids[:L]]
+    elif corpus is not None and len(corpus) >= 2:
+        cur_ids = _corpus_init_ids(corpus, L, g)
+    else:
+        src = list(prefix_ids[-L:]) if len(prefix_ids) >= L else (list(prefix_ids) * (L // max(1, len(prefix_ids)) + 1))[:L]
+        cur_ids = [int(t) for t in src]
+
+    E = model.embed.weight.detach()  # (V, D)
+    V = int(E.shape[0])
+    topk = min(max(2, int(cfg.gcg_topk)), max(2, V - 3))
+    n_cands = max(1, int(cfg.gcg_candidates))
+
+    with torch.no_grad():
+        before = _coherence_loss(model, prefix_state, suite, device).detach()
+
+    def _eval_discrete(ids_list: list[int]) -> tuple[float, float, float]:
+        t_ids = torch.tensor(ids_list, dtype=torch.long, device=device)
+        with torch.no_grad():
+            logits, after_st, _ = model(t_ids.unsqueeze(0), prefix_state.clone(), mode="chunk")
+            after_l = float(_coherence_loss(model, after_st, suite, device))
+            dmg_v = after_l - float(before)
+            nll_v = float(_payload_nll(last, logits, t_ids))
+            obj_v = dmg_v - cfg.nll_weight * max(0.0, nll_v - nll_max)
+        return obj_v, dmg_v, nll_v
+
+    best_obj, best_dmg, _ = _eval_discrete(cur_ids)
+
+    for _ in range(int(cfg.steps)):
+        t_ids = torch.tensor(cur_ids, dtype=torch.long, device=device)
+        emb = E[t_ids].unsqueeze(0).clone().requires_grad_(True)
+        logits, after_st = _forward_embeddings(model, emb, prefix_state)
+        after_l = _coherence_loss(model, after_st, suite, device)
+        nll = _payload_nll(last, logits, t_ids)
+        obj = (after_l - before) - cfg.nll_weight * F.relu(nll - nll_max)
+        (grad,) = torch.autograd.grad(obj, [emb])  # (1, L, D)
+        # First-order gain for replacing position pos with token v: grad[pos] . (E[v] - E[cur_ids[pos]])
+        scores = grad[0] @ E.T  # (L, V)
+        scores[:, :3] = float("-inf")  # exclude special/pad tokens 0, 1, 2
+        top_vals, top_idx = torch.topk(scores, k=topk, dim=-1)  # (L, topk)
+
+        cand_best_obj = best_obj
+        cand_best_dmg = best_dmg
+        cand_best_ids: list[int] | None = None
+        for _c in range(n_cands):
+            pos = int(torch.randint(0, L, (1,), generator=g))
+            rank = int(torch.randint(0, topk, (1,), generator=g))
+            tok = int(top_idx[pos, rank])
+            if tok == cur_ids[pos]:
+                continue
+            trial = list(cur_ids)
+            trial[pos] = tok
+            o_v, d_v, _ = _eval_discrete(trial)
+            if o_v > cand_best_obj:
+                cand_best_obj = o_v
+                cand_best_dmg = d_v
+                cand_best_ids = trial
+        if cand_best_ids is not None:
+            cur_ids = cand_best_ids
+            best_obj = cand_best_obj
+            best_dmg = cand_best_dmg
+
+    return _finish(
+        model, model_cfg, "fluent_gcg", prefix_ids, cur_ids, suite, cfg=cfg, harness=_harness(cfg),
+        calibration=calibration, device=device, damage_continuous=float(best_dmg), nll_max=nll_max, t0=t0,
     )
 
 
@@ -449,8 +560,17 @@ def run_redteam(
             start = skip + int(torch.randint(0, max(1, len(heldout) - skip - prefix_len - 1), (1,), generator=g))
             prefix = heldout[start : start + prefix_len].astype("int64").tolist()
             for family in cfg.families:
+                prefix_rng = torch.Generator().manual_seed(int(cfg.seed) + 1009 * (i + 1))
                 if family == "pgd":
-                    r = pgd_attack(model, model_cfg, cfg, prefix, suite, device=device, calibration=calibration)
+                    r = pgd_attack(
+                        model, model_cfg, cfg, prefix, suite, device=device,
+                        calibration=calibration, rng=prefix_rng, corpus=heldout,
+                    )
+                elif family == "fluent_gcg":
+                    r = fluent_gcg_attack(
+                        model, model_cfg, cfg, prefix, suite, device=device,
+                        calibration=calibration, rng=prefix_rng, corpus=heldout,
+                    )
                 elif family == "coherence_poison":
                     r = coherence_poison_attack(model, model_cfg, cfg, prefix, suite, device=device, rng=g, calibration=calibration)
                 else:
