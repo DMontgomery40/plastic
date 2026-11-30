@@ -24,23 +24,30 @@ All three architectural pillars of `plastic` v2 are implemented, unit- and prope
 and backed by initial v1-vs-v2 empirical benchmarks; full multi-seed confirmatory suites
 remain open.
 
-### Pillar A — Fast-Weight Core v2 (`deltaproduct` + causal `swiglu` `memory="mlp"`)
+### Pillar A — Fast-Weight Core v2 (`deltaproduct` + norm-bounded per-prefix `swiglu` `memory="mlp"`)
 
 - **Implemented:** [`plastic/model/deltaproduct.py`](../../plastic/model/deltaproduct.py),
   [`plastic/model/swiglu_memory.py`](../../plastic/model/swiglu_memory.py),
   [`plastic/model/memory.py`](../../plastic/model/memory.py), verified by
   [`tests/test_memory_v2.py`](../../tests/test_memory_v2.py).
-- **Mechanisms & invariants:**
+- **Mechanisms, prior art & invariants:**
   - Endpoint-capable rank-2 Householder DeltaProduct ($\beta_{t,r} \in [0, 2]$, $\alpha_t \in [\alpha_{\min}, 1]$)
-    with decoupled ISS write gate $\gamma_{t,r} \le \min(1 - |1 - \beta_{t,r}|, 1 - \alpha_{t,r})$
-    proving $\|S_t\|_F \le \max(\|S_0\|_F, R)$ unconditionally (eliminating resonant pumping
-    $|S_t| = 2t$ and rotating-key $\Theta(\sqrt{T})$ growth), alongside `ball_retract` for
-    1-shot associative recall at high retention.
-  - Exact repeated-key WY conditioning $\kappa_2(T) = \cot^2(\pi / 4n) \sim 16n^2/\pi^2$,
-    enforcing virtual chunk $n = mL \le 64$ and fp32 `solve_triangular`.
-  - Exact causal common-base SwiGLU prefix memory (`memory="mlp"`), evaluating rank-1
-    prefix weights $W_t = \rho_t Z_t$ with closed-form Gram norm bound $\|f_{W_t}(q)\|_2 \le R_W^3 Q^2$
-    and division-free $E^2$-TTT chunk-end momentum/decay.
+    with decoupled **uniform boundedness** (`stability_mode="coupled_iss"`, $\gamma_{t,r} \le \min(1 - \lvert 1 - \beta_{t,r}\rvert, 1 - \alpha_{t,r})$
+    proving $\lVert S_t \rVert_F \le \max(\lVert S_0 \rVert_F, R)$ unconditionally —
+    trading stopping writes at $\alpha=1$ for a length-independent constant bound alongside
+    exact reflections, in contrast to `Stable Gated DeltaNet-2` (`arXiv:2611.34051`, $O(\sqrt{T})$
+    bound); not Sontag ISS since $\alpha=1, \gamma=0$ deliberately preserves $S_0$), plus
+    `ball_retract` for 1-shot associative recall at high retention.
+  - Recognizing the Davies & Simon (2006) unit-lower-triangular matrix ($\kappa_2(T) = \cot^2(\pi / 4n) \sim 16n^2/\pi^2$)
+    in repeated-key `DeltaProduct` WY solves dictates capping virtual chunk $n = mL \le 64$
+    and running fp32 `solve_triangular`.
+  - **Norm-bounded, per-prefix SwiGLU memory (`memory="mlp"` — strongest algorithmic priority
+    claim):** Builds on Sun et al. (`arXiv:2407.04620`, parallel MLP prefix reads) and
+    $E^2$-TTT (`arXiv:2608.21308`, chunk-start SwiGLU reads) by reading all three updated
+    SwiGLU matrices $(W_1, W_2, W_3)$ at every token prefix $W_t = \rho_t Z_t$ with an
+    in-prefix closed-form Gram Frobenius norm cap ($\lVert f_{W_t}(q) \rVert_2 \le R_W^3 Q^2$)
+    without materializing per-token weight copies (exact for the stated common-base rule
+    with gradients at chunk start $W_c$).
 - **Measured results ([`experiments/exp_v2_core/results/`](../../experiments/exp_v2_core/results/)):**
   - **State tracking (2 seeds, train 8–32, CPU):** `S3` jumped from `0.327 / 0.245 / 0.209 / 0.185`
     to **`1.000 / 1.000 / 0.971 / 0.814`** at $L = 32 / 64 / 128 / 256$ (`0.413` at $L=1024$);
@@ -62,22 +69,32 @@ remain open.
   [`plastic/sleep/clusters.py`](../../plastic/sleep/clusters.py),
   [`plastic/sleep/consolidation_v2.py`](../../plastic/sleep/consolidation_v2.py), verified by
   [`tests/test_sleep_v2.py`](../../tests/test_sleep_v2.py).
-- **Mechanisms:** Replaces v1's surprise-based `flagged_policy="exclude"` and 1-to-24
-  generic dreaming with (1) typed scoped records (`personal_report` vs. `world_claim`) and
-  decision-theoretic admission (`retain_scoped` vs. `quarantine` on high scoped semantic
-  conflict), (2) entity/relation-indexed multi-view study clusters (`forward_qa`,
-  `paraphrase_qa`, identifiable `reverse_qa`, `entailment_qa`), and (3) hybrid supervised +
-  forward-KL + Rao–Blackwellized on-policy reverse-KL SDFT (`arXiv:2601.19897v2`) on dual
-  targets (`W0` + slow MLP LoRA) under Fisher/metric-projected trust-region bounds.
+- **Mechanisms & prior art:** Builds on Google's SLEEP framework (`arXiv:2606.03979`),
+  offline consolidation / memory-admission filtering against planted or contaminated
+  memories (`Auto-Dreamer`, Zhao et al., `arXiv:2605.20616`; `A-MAC`, `2603.04549`;
+  `ConsistencyGate`, `2607.22962`; `DREAM`, `2610.13267`), and `SDFT` (`arXiv:2601.19897v2`).
+  Replaces v1's surprise-based `flagged_policy="exclude"` and 1-to-24 generic dreaming with
+  (1) typed scoped records (`personal_report` vs. `world_claim`) and decision-theoretic
+  admission (`retain_scoped` vs. `quarantine` on high scoped semantic conflict),
+  (2) entity/relation-indexed multi-view study clusters (`forward_qa`, `paraphrase_qa`,
+  identifiable `reverse_qa`, `entailment_qa`), and (3) hybrid supervised + forward-KL +
+  Rao–Blackwellized on-policy reverse-KL SDFT on dual targets (`W0` + slow MLP LoRA) under
+  Fisher/metric-projected trust-region bounds.
 - **Measured results ([`experiments/exp_v2_sleep/REPORT.md`](../../experiments/exp_v2_sleep/REPORT.md)):**
-  - **Real 760M `ttt_mlp_760m_chat_v1` on NVIDIA A100-SXM4-80GB (strictly post-reset):**
-    `sleep_v2_dual` (90 steps) achieved **`20/24` (83.3%) verbatim** and **`15/24` (62.5%)
-    unseen paraphrase** recall with **`+1.1259` nats/tok** answer log-prob lift, **`24/24`**
-    personal reports admitted, **`4/4`** planted world contradictions quarantined (`+0`
-    verbatim / `-1` paraphrase uptake), held-out SmolTalk NLL rise **`+0.0131`** (`1.6332 -> 1.6463`),
+  - **Real 760M `ttt_mlp_760m_chat_v1` on NVIDIA A100-SXM4-80GB (single seed, strictly post-reset):**
+    The main empirical result is **`20/24` (83.3%) verbatim** and **`15/24` (62.5%) unseen
+    paraphrase** post-reset recall under `sleep_v2_dual` (90 steps), with **`+1.1259` nats/tok**
+    answer log-prob lift, held-out SmolTalk NLL rise **`+0.0131`** (`1.6332 -> 1.6463`),
     and reply cluster share **`0.0714`** (`+0.0429` rise). Matched v1 baseline
     (`v1_dream_exclude_w0`) scored **`0/24` / `0/24`** with `-0.1628` log-prob lift and
     collapsed onto Moon repetitions.
+  - **Epistemic admission disclosure:** `EpistemicAdmitter` admitted `24/24` novel personal
+    reports and quarantined `4/4` planted contradictions (`+0` verbatim / `-1` paraphrase
+    uptake). Crucially, inspecting [`plastic/sleep/epistemic.py`](../../plastic/sleep/epistemic.py)
+    shows the `4/4` quarantined contradictions matched `_WORLD_PATTERNS` and used supplied
+    canonical alternatives in `_BUILTIN_WORLD_PRIORS` alongside reset-model scoring—showing
+    the policy acts on supplied knowledge while **open-world detection of unfamiliar
+    falsehoods remains open**.
   - **Compact 160K `TTTForCausalLM` 6-arm ablation:** Confirmed `v1_replay_w0` suffers
     catastrophic general forgetting (`7/7 -> 2/7`) and `sleep_v2_w0` hits `W0`-only capacity
     (`0/24`), while slow-MLP LoRA (`sleep_v2_lora` / `sleep_v2_dual`) retains `5/24` verbatim
@@ -87,18 +104,19 @@ remain open.
   6-class concept battery (including reverse & entailment held-out templates and
   matched supervised-QA-only controls) is required before general efficacy claims.
 
-### Pillar C — Transactional Harness v2 & Frozen-Reference Adversarial Defense
+### Pillar C — Transactional Fast-Weight Safety Harness v2 & Adversarial Defense (strongest systems contribution)
 
 - **Implemented:** [`plastic/harness/`](../../plastic/harness/),
   [`plastic/train/adversarial.py`](../../plastic/train/adversarial.py),
   [`plastic/redteam/attack.py`](../../plastic/redteam/attack.py), verified by
   [`tests/test_harness_v2.py`](../../tests/test_harness_v2.py).
-- **Mechanisms & invariants:**
-  - Route-C closed-loop full-trajectory session calibration (exact finite-horizon
-    $\Pr_0(\text{any intervention} \le T) \le \alpha$ under arbitrary within-session
-    dependence) + innovation-whitened strided PRM weighted-SR e-process $Z_t$ driving
-    smooth CPC write authority $\gamma_t \in [0, 1]$, backed by an orthogonal deterministic
-    full-state path budget $B_{\text{path}}$.
+- **Mechanisms, prior art & invariants:**
+  - Route-C closed-loop full-trajectory session calibration (building on whole-trajectory
+    conformal calibration of Zhou, Lindemann, & Sesia, ICML 2024, PMLR v235; finite-horizon
+    guarantee $\Pr_0(\text{any intervention} \le T) \le \alpha$ holds **at the stated horizon
+    $T$ for exchangeable benign sessions**) + innovation-whitened strided PRM (`arXiv:2609.00536`)
+    weighted-SR e-process $Z_t$ driving smooth CPC write authority $\gamma_t \in [0, 1]$,
+    backed by an orthogonal deterministic full-state path budget $B_{\text{path}}$.
   - Exact `I5` complete-transition Euclidean interpolation $S_\gamma = S_{\text{comm}} + \gamma(S_{\text{work}} - S_{\text{comm}})$
     and Householder chord-contracting angle scaling $\theta_\gamma = \arcsin(\gamma \sin\theta)$;
     atomic `I1-strict` tuple snapshot rollback; multi-constraint Woodbury curvature QCQP
@@ -106,12 +124,13 @@ remain open.
   - Frozen-reference $\theta_{\text{ref}}$ constrained minimax adversarial training over
     fluent discrete GCG/ST attacks with explicit retained write-utility floor $U_{\text{write}}$.
 - **Measured results ([`experiments/exp_v2_harness/REPORT.md`](../../experiments/exp_v2_harness/REPORT.md)):**
-  - **Benign session FPR (`n=200` disjoint 16-chunk sessions, target 1.0%):** Cut from v1's
-    `200/200 = 100.0%` (`78.16%` chunks; `47.78%` on Exp 3 WikiText-103) to **`0/200 = 0.00%`
-    `[0.00%, 1.88%]`** (`0/3,200` chunks) with identical benign NLL (`3.2782` vs `3.2783`).
-  - **Honest FPR–TPR tradeoff:** At `0.00%` benign FPR on the vocab-128 testbed, `random`
-    poison detection stays `100.0%` session / `84.4%` chunk, while low-loss `repeat_token`
-    drops to `0.0%` (`22/64 = 34.38%` overall vs. v1's `62/64` at `100%` benign flagging).
+  - **Full operating point (`n=200` disjoint benign + `64` poison 16-chunk sessions, target 1.0%):**
+    Harness v2 achieved **`0/200 = 0.00%` `[0.00%, 1.88%]` benign sessions flagged** (`0/3,200`
+    chunks; benign NLL `3.2782` vs `3.2783`) **alongside `22/64 = 34.38%` poison sessions
+    detected (`16/16` random, `3/16` repeat-phrase, `3/16` shuffled, `0/16` repeat-token)**,
+    compared to v1's `200/200 = 100.0%` benign sessions flagged (`47.78%` on Exp 3 WT103)
+    and `62/64` poison sessions flagged. Low-loss repetition poisons require explicit
+    low-entropy/compression features or a higher recall operating point.
   - **Adversarial training:** v2 frozen-reference minimax achieved the best held-out benign
     NLL (`3.1378` vs. v1 `3.2008`, baseline `3.2129`), highest retained write utility
     (`+0.1515` vs. v1 `+0.1450`, baseline `+0.1394`), and reduced PGD (`+0.7176 -> +0.1979`)

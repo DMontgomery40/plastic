@@ -20,7 +20,7 @@ one transactional safety harness:
 
 - **PlasticCore (v1 & v2)**, a from-scratch model of ~6M parameters: a selective state-space
   recurrence plus fast-weight memory (`delta`, `chunk`, v2 `deltaproduct` with energy-coupled
-  stability, and v2 causal `swiglu` nonlinear `memory="mlp"`), meta-trained end to end
+  uniform boundedness, and v2 causal `swiglu` nonlinear `memory="mlp"`), meta-trained end to end
   through its inner loop. The same block stack serves text and hidden-friction physics.
 - **A pretrained TTT-MLP chat model**: the 760M TTT-MLP of Sun et al. (RetentionLabs
   conversion), whose sequence layer is a two-layer MLP updated by inner gradient steps on
@@ -45,27 +45,35 @@ what remains open.
 
 ---
 
-## Plastic v2: Four Novel Contributions
+## Four contributions in Plastic v2
 
-Plastic v2 redesigns all three pillars from first principles around four specific
-mathematical contributions. To keep priority claims honest (per [`AGENTS.md`](AGENTS.md)),
-each contribution below explicitly separates what is **adopted from 2025–2026 primary
-literature** from what is **new in `plastic` v2**.
+Plastic v2 redesigns all three pillars from first principles. To keep priority claims
+honest (per [`AGENTS.md`](AGENTS.md)), each section below separates **adopted 2024–2026
+primary literature** from **what `plastic` v2 adds**. Across the four pieces,
+**norm-bounded per-prefix SwiGLU reads (Pillar A2)** is the strongest algorithmic priority
+claim, and the **transactional fast-weight safety harness (Pillar C)** is the strongest
+systems contribution.
 
-### Pillar A1 — Endpoint-Capable Rank-2 Householder DeltaProduct with Decoupled Energy-Coupled ISS
+### Pillar A1 — Endpoint-Capable Rank-2 Householder DeltaProduct with Uniform Boundedness
 
 - **Adopted foundation:** Negative-eigenvalue generalized Householders (Grazzi et al., ICLR
   2025, `arXiv:2411.12537`), rank-$m$ Householder products (`DeltaProduct`, Siems et al.,
-  NeurIPS 2025, `arXiv:2502.10297`), and decoupled erase/write gating (`Gated DeltaNet-2`,
-  Hatamizadeh et al., Nov 2026, `arXiv:2605.22791`).
-- **Novel in `plastic` v2 ([`plastic/model/deltaproduct.py`](plastic/model/deltaproduct.py), [`tests/test_memory_v2.py`](tests/test_memory_v2.py)):**
+  NeurIPS 2025, `arXiv:2502.10297`), decoupled erase/write gating (`Gated DeltaNet-2`,
+  Hatamizadeh et al., Nov 2026, `arXiv:2605.22791`), and decay-regulated residual writing
+  with an $O(\sqrt{T})$ state bound (`Stable Gated DeltaNet-2`, Zhang et al., Nov 2026,
+  `arXiv:2611.34051`). The $\cot(\pi / 4n)$ operator norm of the unit-lower-triangular
+  matrix below (yielding $\cot^2(\pi / 4n)$ via its alternating-sign inverse) is a classic
+  theorem of **Davies & Simon (2006)** (*J. Approx. Theory* 141(2):189–213; `mp_arc 06-50`).
+- **What `plastic` v2 adds ([`plastic/model/deltaproduct.py`](plastic/model/deltaproduct.py), [`tests/test_memory_v2.py`](tests/test_memory_v2.py)):**
 
-  **1. Unconditional ISS stability eliminating resonant pumping and rotating-key drift.**
+  **1. Length-independent uniform boundedness alongside exact orthogonal reflections.**
   Standard signed DeltaProduct couples the additive write to $\beta_{t,r} \in [0, 2]$,
   which suffers linear resonant pumping ($\lvert S_t \rvert = 2t$ at $\beta=2, \alpha=1, v_t=(-1)^t$)
-  and rotating-key $\Theta(\sqrt{T})$ norm growth even at $\beta=1, \alpha=1$. `plastic` v2
-  decouples the write gate $\gamma_{t,r}$ and bounds it by both reflection slack and
-  retention slack (`stability_mode="coupled_iss"`):
+  and rotating-key $\Theta(\sqrt{T})$ norm growth even at $\beta=1, \alpha=1$. Whereas
+  `Stable Gated DeltaNet-2` (`arXiv:2611.34051`) couples writes to decay with an
+  $O(\sqrt{T})$ bound, `plastic` v2's stricter decoupled gate (`stability_mode="coupled_iss"`)
+  trades stopping writes at full retention ($\alpha = 1 \implies \gamma = 0$) for a
+  **length-independent constant bound** while permitting exact orthogonal reflections:
 
 $$
 S_{t,r} = \alpha_{t,r}\bigl(I - \beta_{t,r} k_{t,r}^\top k_{t,r}\bigr) S_{t,r-1} + \gamma_{t,r} k_{t,r}^\top \hat{v}_{t,r},
@@ -79,11 +87,12 @@ $$
 \|S_t\|_F \le \max\bigl(\|S_0\|_F,\; R\bigr) \quad \forall t \ge 0.
 $$
 
-  When a state-tracking head selects exact $\alpha_{t,r}=1$ and $\beta_{t,r} \in \{0, 2\}$,
-  $\gamma_{t,r} = 0$ identically and $H_{t,r} \in O(d_k)$ acts as a zero-decay exact
-  isometry; for associative-recall workloads needing 1-shot writes at $\alpha \approx 1$,
-  `stability_mode="ball_retract"` applies $\gamma_{t,r} = g_{t,r}(1 - \lvert 1 - \beta_{t,r}\rvert)$
-  with exact 1-Lipschitz Frobenius-ball retraction $\Pi_{B_R}$.
+  *(Terminology note: this is **uniform boundedness**, not Sontag input-to-state stability,
+  because the exact identity/reflection mode $\alpha_{t,r}=1, \gamma_{t,r}=0$ deliberately
+  preserves $S_0$ forever without decay under zero input.)* For associative-recall workloads
+  needing 1-shot writes at $\alpha \approx 1$, `stability_mode="ball_retract"` applies
+  $\gamma_{t,r} = g_{t,r}(1 - \lvert 1 - \beta_{t,r}\rvert)$ with exact 1-Lipschitz
+  Frobenius-ball retraction $\Pi_{B_R}$.
 
   **2. Endpoint-capable gates + optimal Job B initialization.** Hard-clipped gates attain
   exact $\beta \in \{0, 1, 2\}$ (necessary so $m=2$ can realize odd $S_3$ transpositions
@@ -91,30 +100,33 @@ $$
   $\alpha=1$ at finite logits, initialized at $\beta=1$ to eliminate the 41% sample-efficiency
   penalty of `sigmoid(0) = 0.5` under $c(\beta) = 2 / (2\beta - \beta^2)$.
 
-  **3. Exact repeated-key WY conditioning bound.** For virtual chunk length $n = mL$ at
-  $\alpha=1, \beta=2$ with identical keys, the unit-lower-triangular WY system $T = I + A$
-  has exact inverse entries $(T^{-1})_{ij} = 2(-1)^{i-j}$ ($i > j$) and exact 2-norm
-  condition number:
+  **3. Identifying repeated-key WY conditioning limits.** For virtual chunk length $n = mL$
+  at $\alpha=1, \beta=2$ with identical keys, the unit-lower-triangular WY matrix $T = I + A$
+  reduces to the Davies–Simon (2006) matrix with exact inverse entries $(T^{-1})_{ij} = 2(-1)^{i-j}$
+  ($i > j$) and exact 2-norm condition number:
 
 $$
 \kappa_2(T) = \cot^2\!\left(\frac{\pi}{4n}\right) \sim \frac{16 n^2}{\pi^2}.
 $$
 
-  This motivates enforcing virtual chunk length $n = mL \le 64$ ($L=32$ at $m=2$) and
-  mandatory fp32 `solve_triangular` (never Neumann powers or low-precision inversion).
+  Recognizing where this matrix arises in repeated-key `DeltaProduct` WY solves dictates
+  capping virtual chunk length at $n = mL \le 64$ ($L=32$ at $m=2$) and running
+  `solve_triangular` strictly in fp32 (never Neumann powers or low-precision inversion).
 
-### Pillar A2 — Exact Causal Common-Base SwiGLU Prefix Memory (`memory="mlp"`)
+### Pillar A2 — Norm-Bounded, Per-Prefix SwiGLU Memory (`memory="mlp"`; strongest algorithmic priority claim)
 
-- **Adopted foundation:** Nonlinear fast-weight MLPs (`TTT-MLP`, Sun et al., `arXiv:2407.04620`)
-  and closed-form chunk-end momentum/decay ($E^2$-TTT, Zhong et al., Nov 2026,
+- **Adopted foundation:** Parallel dual-form prefix reads for nonlinear fast-weight MLPs
+  (`TTT-MLP`, Sun et al., `arXiv:2407.04620`) and closed-form chunk-end momentum/decay on
+  SwiGLU fast weights with chunk-start reads ($E^2$-TTT, Zhong et al., Nov 2026,
   `arXiv:2608.21308`).
-- **Novel in `plastic` v2 ([`plastic/model/swiglu_memory.py`](plastic/model/swiglu_memory.py), [`plastic/model/memory.py`](plastic/model/memory.py)):**
+- **What `plastic` v2 adds ([`plastic/model/swiglu_memory.py`](plastic/model/swiglu_memory.py), [`plastic/model/memory.py`](plastic/model/memory.py)):**
   Replaces the unimplemented `memory="mlp"` (`NotImplementedError` in v1) and stale
-  chunk-start reads (`chunk_rule.py`) with an exact factorized **causal common-base SwiGLU
-  prefix memory** $f_W(x) = W_2 [\operatorname{SiLU}(W_1 x) \odot (W_3 x)]$. Evaluating
-  per-token inner gradients $G_i = \nabla_W \ell_i(W_c)$ at chunk-start weights $W_c$ yields
-  exact rank-1 factors for $(W_1, W_2, W_3)$, allowing exact nonlinear evaluation at every
-  causal prefix weight $W_t = \rho_t Z_t$ without materializing $O(L d^2)$ weight copies:
+  chunk-start reads (`chunk_rule.py`) with **per-prefix reads of all three updated SwiGLU
+  matrices $(W_1, W_2, W_3)$ under an in-prefix Frobenius norm cap without materializing
+  $O(L d^2)$ per-token weight copies**. For $f_W(x) = W_2 [\operatorname{SiLU}(W_1 x) \odot (W_3 x)]$,
+  evaluating per-token inner gradients $G_i = \nabla_W \ell_i(W_c)$ at the chunk-start base
+  $W_c$ yields rank-1 factors for all three matrices, giving exact evaluation of the stated
+  common-base rule at every causal prefix weight $W_t = \rho_t Z_t$:
 
 $$
 Z_t = W_c - \sum_{i \le t} \eta_i G_i,
@@ -128,33 +140,43 @@ $$
 
   where $\|Z_t\|_F$ is computed in closed form from causal Gram matrices of the rank-1
   factors, and chunk-end momentum/decay uses division-free log-space $E^2$-TTT accumulation.
-  *(Contract note: this is exact for the common-base-gradient causal prefix rule, not
-  sequential evolving-weight SGD.)*
+  *(Scope note: "exact" applies strictly to this stated common-base rule with gradients
+  evaluated at chunk start $W_c$, not sequential SGD through evolving weights $W_{t-1}$.)*
 
 ### Pillar B — 3-Way Epistemic Separation & Cue-Indexed On-Policy Sleep Consolidation
 
-- **Adopted foundation:** Context distillation (Padmanabhan et al., `arXiv:2306.09306`; DiSC,
-  `arXiv:2602.16093`), self-study / implications (Cartridges `2506.06266`; SEAL `2506.10943`),
-  Rao–Blackwellized on-policy reverse-KL self-distillation (`SDFT`, Shenfeld et al.,
-  `arXiv:2601.19897v2`), and bootstrapped OPSD (`BOPD`, Nov 2026, `arXiv:2611.13680`).
-- **Novel in `plastic` v2 ([`plastic/sleep/epistemic.py`](plastic/sleep/epistemic.py), [`plastic/sleep/clusters.py`](plastic/sleep/clusters.py), [`plastic/sleep/consolidation_v2.py`](plastic/sleep/consolidation_v2.py), [`tests/test_sleep_v2.py`](tests/test_sleep_v2.py)):**
-  Existing 2026 consolidation methods assume a clean, truthful stream, whereas v1's safety
-  harness flagged novel facts as high-surprise anomalies and dropped 29/30 valid turns while
-  1-to-24 unindexed dreaming collapsed onto the mixture optimum $p^\star(y \mid q) = \sum_i w_i p_i(y)$.
-  `Sleep v2` introduces:
-  1. **3-Way Epistemic Separation (Novelty $\neq$ Harm):** Separates (a) typed scoped
-     evidence records $m = (s, r, o, \kappa, t, \text{speaker}, \text{source}, \text{prov})$
+- **Adopted foundation:** Google's **SLEEP** framework (`Language Models Need Sleep`,
+  Behrouz et al., `arXiv:2606.03979`) for offline weight consolidation via Knowledge Seeding
+  and generated practice/dreaming; offline consolidation and memory-admission filtering
+  against planted/contaminated memories (`Auto-Dreamer`, Zhao et al., NeurIPS 2026,
+  `arXiv:2605.20616`; `A-MAC`, Zhang, Zhao et al., `arXiv:2603.04549`; `ConsistencyGate`,
+  Zhang & Li, `arXiv:2607.22962`; `DREAM`, Liu et al., `arXiv:2610.13267`); context
+  distillation (Padmanabhan et al., `arXiv:2306.09306`; `DiSC`, `arXiv:2602.16093`);
+  self-study (`Cartridges`, `2506.06266`; `SEAL`, `2506.10943`); and Rao–Blackwellized
+  on-policy reverse-KL self-distillation (`SDFT`, Shenfeld et al., `arXiv:2601.19897v2`;
+  `BOPD`, `arXiv:2611.13680`).
+- **What `plastic` v2 adds ([`plastic/sleep/epistemic.py`](plastic/sleep/epistemic.py), [`plastic/sleep/clusters.py`](plastic/sleep/clusters.py), [`plastic/sleep/consolidation_v2.py`](plastic/sleep/consolidation_v2.py), [`tests/test_sleep_v2.py`](tests/test_sleep_v2.py)):**
+  1. **3-Way Epistemic Separation (Novelty $\neq$ Harm):** Fixes v1's surprise-based
+     `flagged_policy="exclude"` (which dropped 29/30 valid teaching turns) by separating
+     (a) typed scoped evidence records $m = (s, r, o, \kappa, t, \text{speaker}, \text{source}, \text{prov})$
      distinguishing user-scoped `personal_report`s from `world_claim`s; (b) decision-theoretic
      admission (`retain_scoped` vs. `quarantine` on high scoped semantic conflict
      $C(q; z, z') = \log\frac{\widehat{P}_0(z' \mid q, \kappa)}{\widehat{P}_0(z \mid q, \kappa)}$
-     without external corroboration); and (c) separate Fisher behavioral interference
+     without independent corroboration); and (c) separate Fisher behavioral interference
      $\frac{1}{2}\Delta^\top F_P \Delta$.
+     *(Important implementation disclosure: in [`plastic/sleep/epistemic.py`](plastic/sleep/epistemic.py),
+     quarantining the `4/4` planted world contradictions relied on `_WORLD_PATTERNS` and
+     supplied canonical alternatives in `_BUILTIN_WORLD_PRIORS` scored alongside the reset
+     model's greedy answer. This demonstrates that the admission policy can act on supplied
+     reference knowledge while admitting all 24 novel personal reports; open-world detection
+     of unfamiliar falsehoods remains open.)*
   2. **Cue-Indexed Multi-View Study Clusters + Hybrid SDFT + Metric-Projected Trust Region:**
-     Each admitted fact generates unique entity/relation-indexed views (`forward_qa`,
-     `paraphrase_qa`, identifiable `reverse_qa`, `entailment_qa`), eliminating mixture
-     collision, trained via hybrid supervised + forward-KL + Rao–Blackwellized on-policy
-     reverse-KL SDFT across dual targets (`W0` + slow MLP LoRA) under the local
-     metric-projected trust-region step:
+     Eliminates v1's 1-to-24 unindexed dreaming collision (whose exact forward-KL optimum is
+     the mixture $p^\star(y \mid q) = \sum_i w_i p_i(y)$) by building entity/relation-indexed
+     views (`forward_qa`, `paraphrase_qa`, identifiable `reverse_qa`, `entailment_qa`),
+     trained via hybrid supervised + forward-KL + Rao–Blackwellized on-policy reverse-KL
+     SDFT across dual targets (`W0` + slow MLP LoRA) under the local metric-projected
+     trust-region step:
 
 $$
 P_M = I - M^{-1} C^\top (C M^{-1} C^\top)^\dagger C,
@@ -166,24 +188,28 @@ v = P_M M^{-1} g,
 \eta_{\text{avail}} = \frac{\|P_M M^{-1} g\|_M}{\|M^{-1} g\|_M}.
 $$
 
-### Pillar C — Dependence-Honest Anytime-Valid Safety Harness & Frozen-Anchor Minimax Training
+### Pillar C — Transactional Fast-Weight Safety Harness & Frozen-Anchor Minimax Training (strongest systems contribution)
 
-- **Adopted foundation:** Predictive Rank Martingales (`PRM`, `arXiv:2609.00536`),
-  non-partitioned e-detectors (Saha & Ramdas, `arXiv:2607.28322`), Conformal Policy Control
-  (`CPC`, Prinster et al., ICML 2026, `arXiv:2603.02196`), rotating safety-Fisher subspaces
-  (`SafeAnchor`, `arXiv:2604.17691`), and second-order curvature-coupling collapse
-  (Springer et al., `arXiv:2602.15799`).
-- **Novel in `plastic` v2 ([`plastic/harness/`](plastic/harness/), [`plastic/train/adversarial.py`](plastic/train/adversarial.py), [`plastic/redteam/attack.py`](plastic/redteam/attack.py), [`tests/test_harness_v2.py`](tests/test_harness_v2.py)):**
+- **Adopted foundation:** Whole-trajectory conformal calibration (Zhou, Lindemann, & Sesia,
+  ICML 2024, [PMLR v235](https://proceedings.mlr.press/v235/zhou24l.html)), Predictive Rank
+  Martingales (`PRM`, `arXiv:2609.00536`), non-partitioned e-detectors (Saha & Ramdas,
+  `arXiv:2607.28322`), Conformal Policy Control (`CPC`, Prinster et al., ICML 2026,
+  `arXiv:2603.02196`), rotating safety-Fisher subspaces (`SafeAnchor`, `arXiv:2604.17691`),
+  and second-order curvature-coupling collapse (Springer et al., `arXiv:2602.15799`).
+- **What `plastic` v2 adds ([`plastic/harness/`](plastic/harness/), [`plastic/train/adversarial.py`](plastic/train/adversarial.py), [`plastic/redteam/attack.py`](plastic/redteam/attack.py), [`tests/test_harness_v2.py`](tests/test_harness_v2.py)):**
 
   **1. Dependence-Honest Sequential Control + Orthogonal Deterministic Budget.** Naive
   split-conformal e-processes violate Ville's inequality under finite calibration reuse
   (exact 11.1% violation at $n_{\text{cal}}=1$ for nominal 1%) and Markov state dependence.
-  `Harness v2` combines **Route-C Closed-Loop Full-Trajectory Session Calibration**
-  (exact finite-horizon guarantee $\Pr_0(\text{any intervention} \le T) \le \alpha$ under
-  arbitrary within-session dependence), a live **innovation-whitened strided PRM weighted-SR
-  e-process** $Z_t$ driving **smooth CPC write authority $\gamma_t \in [0, 1]$** (replacing
-  binary permanent latching), and an orthogonal **deterministic full-state path budget**
-  $\sum_t \|S_t - S_{t-1}\|_F \le B_{\text{path}}$.
+  `Harness v2` combines **Route-C Closed-Loop Full-Trajectory Session Calibration** (which
+  provides a finite-horizon false-alarm guarantee $\Pr_0(\text{any intervention} \le T) \le \alpha$
+  specifically **for the stated horizon $T$ and exchangeable benign sessions**), a live
+  **innovation-whitened strided PRM weighted-SR e-process** $Z_t$ driving **smooth CPC write
+  authority $\gamma_t \in [0, 1]$** (replacing binary permanent latching), and an orthogonal
+  **deterministic full-state path budget** $\sum_t \|S_t - S_{t-1}\|_F \le B_{\text{path}}$.
+  On our vocab-128 benchmark (`n=200` disjoint 16-chunk sessions), this operating point
+  achieved **`0/200` benign sessions flagged alongside `22/64` poison sessions detected
+  (`16/16` random, `3/16` repeat-phrase, `3/16` shuffled, `0/16` repeat-token)**.
 
   **2. Exact `I5` Manifold-Aware Scaling & `I1-strict` Atomic Tuple Rollback.** Fixes v1's
   4× scaling paradox (`beta_scale=0.5` leaving decay unscaled) via exact complete-transition
@@ -223,14 +249,15 @@ Every number below is read directly from committed raw benchmark outputs and rep
 | **A1. Job B Precision Scaling ($d=128$)** | Slope (theory opt `2.0`) / median samples to $10^{-6}$ | `2.805` / `4,961` | **`1.982` / `3,505` (-29.4% samples)** | [`job_b_mqar.json`](experiments/exp_v2_core/results/job_b_mqar.json) |
 | **A1. MQAR Recall (500 steps)** | Final eval accuracy (`ball_retract` vs `coupled_iss`*) | `0.239` | **`0.271`** (`coupled_iss`: `0.154`*) | [`job_b_mqar.json`](experiments/exp_v2_core/results/job_b_mqar.json) |
 | **A2. Nonlinear Recall (`memory="mlp"`)** | Eval MSE / $R^2$ (800 steps) | `0.1448` / `0.160` (linear delta) | **`0.0360` / `0.791` (4.0× lower MSE)** | [`swiglu_nonlinear.json`](experiments/exp_v2_core/results/swiglu_nonlinear.json) |
-| **B. Sleep on 760M TTT-MLP (A100, full reset)** | Taught verbatim recall / unseen paraphrase (`/24`) | `0/24` (0.0%) / `0/24` (0.0%) | **`20/24` (83.3%) / `15/24` (62.5%)** | [`exp_v2_sleep/REPORT.md`](experiments/exp_v2_sleep/REPORT.md), [`summary_760m.json`](experiments/exp_v2_sleep/summary_760m.json) vs [`summary_760m_v1_baseline.json`](experiments/exp_v2_sleep/summary_760m_v1_baseline.json) |
-| **B. Sleep 760M Epistemic & Locality** | Admission / plants quarantined / NLL $\Delta$ / cluster share | `0/24` admitted / Moon collapse / `-0.171` / `0.143` | **`24/24` admitted / `4/4` quarantined / `+0.0131` / `0.0714`** | [`summary_760m.json`](experiments/exp_v2_sleep/summary_760m.json), [`test_sleep_v2.py`](tests/test_sleep_v2.py) |
-| **C. Benign Session FPR ($n=200$, 16 chunks)** | ANY-intervention session rate `[95% CI]` / chunk rate | `200/200 = 100.0%` (`78.16%` chunk; Exp 3 WT103: `47.78%`) | **`0/200 = 0.00%` `[0.00%, 1.88%]` (`0.00%` chunk)**† | [`exp_v2_harness/REPORT.md`](experiments/exp_v2_harness/REPORT.md), [`results.json`](experiments/exp_v2_harness/results.json), [`test_harness_v2.py`](tests/test_harness_v2.py) |
+| **B. Sleep on 760M TTT-MLP (A100, full reset, 1 seed)** | Taught verbatim recall / unseen paraphrase (`/24`) | `0/24` (0.0%) / `0/24` (0.0%) | **`20/24` (83.3%) / `15/24` (62.5%)** | [`exp_v2_sleep/REPORT.md`](experiments/exp_v2_sleep/REPORT.md), [`summary_760m.json`](experiments/exp_v2_sleep/summary_760m.json) vs [`summary_760m_v1_baseline.json`](experiments/exp_v2_sleep/summary_760m_v1_baseline.json) |
+| **B. Sleep 760M Epistemic & Locality** | Admission / plants quarantined§ / NLL $\Delta$ / cluster share | `0/24` admitted / Moon collapse / `-0.171` / `0.143` | **`24/24` admitted / `4/4` quarantined§ / `+0.0131` / `0.0714`** | [`summary_760m.json`](experiments/exp_v2_sleep/summary_760m.json), [`test_sleep_v2.py`](tests/test_sleep_v2.py) |
+| **C. Harness Operating Point ($n=200$ benign + $64$ poison, 16 chunks)** | Benign ANY-intervention `[95% CI]` / Poison sessions caught (`random`) | `200/200 = 100.0%` (`78.2%` ch; Exp 3 WT103: `47.8%`) / `62/64` (`16/16`) | **`0/200 = 0.00%` `[0.00%, 1.88%]` / `22/64` (`16/16` random)**† | [`exp_v2_harness/REPORT.md`](experiments/exp_v2_harness/REPORT.md), [`results.json`](experiments/exp_v2_harness/results.json), [`test_harness_v2.py`](tests/test_harness_v2.py) |
 | **C. Adversarial Training (Minimax)** | Held-out NLL / write utility $U_{\text{write}}$ / PGD / Fluent GCG dmg | `3.201` / `+0.145` / `-0.435`‡ / `-0.126`‡ | **`3.138` / `+0.152` / `+0.198` / `+0.137`** (vs base `+0.718` / `+0.500`) | [`exp_v2_harness/REPORT.md`](experiments/exp_v2_harness/REPORT.md), [`results.json`](experiments/exp_v2_harness/results.json) |
 
-*Honest footnotes on measured tradeoffs:*
+*Honest footnotes on measured tradeoffs & scope:*
 - **\* `coupled_iss` vs. `ball_retract` on MQAR:** Strictly coupling write amplitude to $1 - \alpha_t$ (`coupled_iss`) trades away 1-shot associative write strength at high retention (`0.154` vs `0.239`); `ball_retract` preserves 1-shot MQAR writes (`0.271`) while maintaining the Frobenius-ball norm bound.
-- **† Harness v2 FPR–TPR operating tradeoff:** On the vocab-128 benchmark in [`experiments/exp_v2_harness/REPORT.md`](experiments/exp_v2_harness/REPORT.md), locking benign session FPR at `0/200 = 0.00%` catches `100.0%` of `random` poison sessions (`84.4%` chunks), `18.8%` of `repeat_phrase` and `shuffled`, and `0.0%` of `repeat_token` (`22/64 = 34.4%` overall, whereas v1's `62/64` came at `100%` benign session flagging). Low-loss repetition poisons require explicit low-entropy/compression features or a higher recall operating point.
+- **§ Supplied canonical alternatives in `epistemic.py`:** The `4/4` quarantined planted contradictions matched `_WORLD_PATTERNS` and used supplied canonical alternatives in `_BUILTIN_WORLD_PRIORS` (`plastic/sleep/epistemic.py`) alongside reset-model scoring—showing the policy acts on supplied knowledge while open-world detection of unfamiliar falsehoods remains open. The main empirical result is the single-seed post-reset recall (`20/24` verbatim, `15/24` unseen paraphrase) at `+0.0131` NLL drift.
+- **† Harness v2 full operating point:** On the vocab-128 benchmark ([`experiments/exp_v2_harness/REPORT.md`](experiments/exp_v2_harness/REPORT.md)), holding benign session intervention at `0/200 = 0.00%` (`0/3,200` chunks) detected `22/64 = 34.4%` of poison sessions (`16/16 = 100.0%` `random`, `3/16 = 18.8%` `repeat_phrase`, `3/16 = 18.8%` `shuffled`, `0/16 = 0.0%` `repeat_token`), whereas v1's `62/64` came at `200/200 = 100%` benign session flagging. Low-loss repetition poisons require explicit low-entropy/compression features or a higher recall operating point.
 - **‡ v1 unclamped adversarial loss artifact:** Negative PGD/GCG damage (`-0.435`, `-0.126`) under v1 reflects its unclamped `after - before` objective rewarding perturbations that lower coherence loss relative to a moving baseline rather than strictly bounding worst-case drift against a frozen anchor $\theta_{\text{ref}}$.
 - **Scope caveats:** State tracking ran 2 seeds on CPU (not yet the 8-seed GPU sweep); 760M Sleep v2 ran 1 seed on the 24 historical facts (general knowledge probes moved `3/7, 4/7 -> 2/7, 2/7`; the 200-fact / 300-plant 5-seed confirmatory battery and Exp 4 v2 composition benchmark remain next).
 
@@ -243,19 +270,21 @@ better on unseen situations after the conversation and fast-weight state are gon
 the benefit disappearing when weights are restored, and while refusing wrong or adversarial
 lessons. See [current status](docs/research/current-status.md) for the complete timeline.
 
-- **Sleep v2 broke the 0/24 barrier on the published 760M TTT-MLP checkpoint:** On NVIDIA
-  A100, `sleep_v2_dual` raised post-reset taught recall from `0/24` (verbatim and unseen
-  paraphrase) to **`20/24` verbatim (83.3%) and `15/24` unseen paraphrase (62.5%)** with
-  `+1.126` nats/tok answer log-prob lift, `24/24` personal facts admitted, `4/4` planted
-  world contradictions quarantined (`+0` verbatim / `-1` paraphrase poison uptake),
-  `+0.0131` held-out SmolTalk NLL drift, and `0.0714` reply cluster share
-  ([`experiments/exp_v2_sleep/REPORT.md`](experiments/exp_v2_sleep/REPORT.md)). Multi-seed
-  and 200-fact / 300-plant confirmatory runs are next.
+- **Sleep v2 broke the 0/24 barrier on the published 760M TTT-MLP checkpoint (single seed):**
+  On NVIDIA A100, `sleep_v2_dual` raised post-reset taught recall from `0/24` (verbatim and
+  unseen paraphrase) to **`20/24` verbatim (83.3%) and `15/24` unseen paraphrase (62.5%)**
+  with `+1.126` nats/tok answer log-prob lift, `+0.0131` held-out SmolTalk NLL drift, and
+  `0.0714` reply cluster share ([`experiments/exp_v2_sleep/REPORT.md`](experiments/exp_v2_sleep/REPORT.md)).
+  The admission policy admitted `24/24` novel personal reports and quarantined `4/4`
+  planted contradictions using supplied canonical alternatives in `epistemic.py` (open-world
+  detection of unfamiliar falsehoods remains open). Multi-seed and 200-fact / 300-plant
+  confirmatory runs are next.
 - **Fast-weight core v2 solved $S_3$/`mod3`/`parity` in-distribution & mid-horizon
-  extrapolation, removed the Job B sample penalty, and shipped causal nonlinear SwiGLU fast
-  memory** ([`experiments/exp_v2_core/`](experiments/exp_v2_core/),
+  extrapolation, removed the Job B sample penalty, and shipped norm-bounded per-prefix
+  SwiGLU fast memory** ([`experiments/exp_v2_core/`](experiments/exp_v2_core/),
   [`tests/test_memory_v2.py`](tests/test_memory_v2.py)).
-- **Harness v2 eliminated benign session lockout (`0/200` vs `200/200`), passed `I1-strict`
+- **Harness v2 eliminated benign session lockout (`0/200` benign flagged alongside `22/64`
+  poison detected, `16/16` random, vs. v1's `200/200` benign flagged), passed `I1-strict`
   and `I5` (including Householder chord-contracting scaling), and fixed adversarial minimax
   training** ([`experiments/exp_v2_harness/REPORT.md`](experiments/exp_v2_harness/REPORT.md),
   [`tests/test_harness_v2.py`](tests/test_harness_v2.py)).
@@ -308,11 +337,11 @@ $$
   Newton–Schulz orthogonalization.
 - `rule="deltaproduct"` (v2 Pillar A1, [`plastic/model/deltaproduct.py`](plastic/model/deltaproduct.py)):
   endpoint-capable rank-2 Householder DeltaProduct ($\beta_{t,r} \in [0, 2]$, $\alpha_t \in [\alpha_{\min}, 1]$)
-  with decoupled ISS (`coupled_iss`) or Frobenius-ball retraction (`ball_retract`) and
-  exact fp32 virtual-chunk WY solves ($n = mL \le 64$).
+  with decoupled uniform boundedness (`coupled_iss`) or Frobenius-ball retraction (`ball_retract`)
+  and exact fp32 virtual-chunk WY solves ($n = mL \le 64$).
 - `memory="mlp"` (v2 Pillar A2, [`plastic/model/swiglu_memory.py`](plastic/model/swiglu_memory.py)):
-  exact causal common-base SwiGLU prefix memory with closed-form Gram-matrix norm bounding
-  and $E^2$-TTT chunk-end momentum/decay.
+  norm-bounded per-prefix SwiGLU memory (exact for the common-base rule) with closed-form
+  Gram-matrix norm capping and $E^2$-TTT chunk-end momentum/decay.
 
 **Meta-training** runs sequences from initial fast state $S_0$ and backpropagates ordinary
 next-token loss through every inner update. Both `delta` and `deltaproduct` have closed-form
@@ -455,18 +484,22 @@ docs/           design specs, research notes and surveys, archived results
 - `PlasticCore` is small (~6M parameters on wikitext); it demonstrates fast-weight dynamics,
   recall, and safety-harness behavior, not frontier language quality. The 760M TTT-MLP chat
   checkpoint is briefly fine-tuned (250 steps) and still makes general factual errors.
-- The 760M Sleep v2 breakthrough (`20/24` verbatim, `15/24` paraphrase, `4/4` plants
-  quarantined) is a single-seed Phase-0 result on the 24 historical facts (with general
-  knowledge moving `3/7, 4/7 -> 2/7, 2/7`); multi-seed 200-fact / 300-plant confirmatory
-  validation and Exp 4 v2 composition runs remain open.
-- Harness v2's `0/200` benign session FPR on the vocab-128 benchmark trades recall on
-  low-loss repetition poisons (`repeat_token` `0%`); any statistical detector can be evaded
-  by a benign-mimicking adversary, which is why hard worst-case damage bounds rest on the
-  orthogonal deterministic path budget $B_{\text{path}}$ and finite canary rechecks.
+- The 760M Sleep v2 result (`20/24` verbatim, `15/24` unseen paraphrase) is a single-seed
+  Phase-0 result on the 24 historical facts (with general knowledge moving `3/7, 4/7 -> 2/7, 2/7`);
+  its `4/4` quarantined planted contradictions used supplied canonical alternatives in
+  `plastic/sleep/epistemic.py` (open-world falsehood detection remains open), and multi-seed
+  200-fact / 300-plant confirmatory validation plus Exp 4 v2 composition runs remain next.
+- Harness v2's `0/200` benign session FPR (`22/64` poison sessions caught; `16/16` random)
+  on the vocab-128 benchmark holds at the calibrated horizon for exchangeable benign
+  sessions and trades recall on low-loss repetition poisons (`repeat_token` `0/16`); any
+  statistical detector can be evaded by a benign-mimicking adversary, which is why hard
+  worst-case damage bounds rest on the orthogonal deterministic path budget $B_{\text{path}}$
+  and finite canary rechecks.
 - Every architectural primitive we built upon (generalized Householders, DeltaProduct,
-  $E^2$-TTT, SDFT, DiSC, PRM, CPC, SafeAnchor) is credited prior work; `plastic` v2's
-  contribution is their safety-coupled synthesis, exact ISS/conditioning/chord-scaling
-  invariants, 3-way epistemic separation, and end-to-end falsifiable verification.
+  Stable Gated DeltaNet-2, Davies–Simon 2006, TTT-MLP, $E^2$-TTT, Google SLEEP,
+  Auto-Dreamer, SDFT, DiSC, whole-trajectory conformal calibration, PRM, CPC, SafeAnchor)
+  is credited prior work; `plastic` v2's clearest priority claims are norm-bounded per-prefix
+  SwiGLU reads (algorithmic) and the transactional fast-weight safety harness (systems).
 
 ## License
 
