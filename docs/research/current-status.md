@@ -1,117 +1,159 @@
 # Current research status
 
-Updated 24 September 2026. This page describes active work. Dated reports preserve
-experiment history and do not override this direction.
+Updated 30 November 2026. This page describes active work across the **Plastic v2**
+release. Dated September 2026 reports remain archived as baseline evidence and are clearly
+separated from v2 results.
 
-For reproduction commands, available checkpoints and ways to help, see
-[Contributing to the research](contributing-research.md). Contract reports are indexed in
-[text-rules results](results/text-rules-2026-09-23/README.md) and
-[mechanism-testbed results](results/contract-2026-09-23/README.md); the Sleep outputs are in
-[Sleep results](results/sleep-2026-09-23/README.md).
+Live surfaces:
+[**`plastic.dtmont.com`**](https://plastic.dtmont.com) ·
+[GitHub](https://github.com/DMontgomery40/plastic) ·
+[Hugging Face Models](https://huggingface.co/dmontgomery40/plastic) ·
+[Hugging Face Space](https://huggingface.co/spaces/dmontgomery40/plastic)
 
+For reproduction commands and checkpoints, see [Contributing to the research](contributing-research.md)
+and [Checkpoints](../checkpoints.md). V2 experiment artifacts live in
+[`experiments/exp_v2_core/`](../../experiments/exp_v2_core/),
+[`experiments/exp_v2_sleep/REPORT.md`](../../experiments/exp_v2_sleep/REPORT.md), and
+[`experiments/exp_v2_harness/REPORT.md`](../../experiments/exp_v2_harness/REPORT.md).
 
-## Active investigation
+---
 
-The question is whether accumulated experience can change a model's weights so that it does
-better on situations it has not seen, judged after the conversation and the temporary fast-weight
-state are gone, with the benefit disappearing when the weights are restored, and whether wrong
-lessons can be refused. The measurement is the learning contract: the
-[mechanism-testbed contract](../superpowers/specs/2026-09-23-mechanism-testbed-and-contract.md)
-for the from-scratch recurrent learners and the
-[text rule contract](../superpowers/specs/2026-09-23-text-rule-contract.md) for the pretrained
-TTT-MLP chat checkpoint (760M, chat fine-tuning finished 23 September).
+## Plastic v2 Milestone Status (30 November 2026)
 
-**One lasting update has passed the contract's first test, on three seeds.** On the text rule task
-(decorations of a copied word list, rules not stated), 20 gradient steps on the TTT layers'
-initial fast weights W0 from 17 worked lessons raised exact answers after a single worked example
-from 0.31 to 1.0 on held-out compositions, measured after a reset, and restoring W0 removed the
-effect. The gradient flows
-through the model's own inner-loop updates, so this is the TTT training objective applied online
-to a small stream (closest prior work: online meta-learning and the meta-learned initialisation of
-end-to-end TTT), not a new mechanism. An external review (24 September) showed that an untrained
-template copier, which never reads the rule names, is also exact on every answer after the first
-worked example (16/16 after one example on the archive's own held-out inputs); every report now
-carries that copier's score. Scores after the first answer therefore show faster adaptation to the
-demonstration format, not knowledge of the named rules; the first answer of an episode, where there
-is nothing to copy, is the test, and the first-situation choice score measures it. The
-[corrected runs](results/text-rules-2026-09-24/README.md) replicate the adaptation gain with every
-composition trained on three seeds and splits, show that the archived poison refusal was collateral on a near-tie item
-and does not survive the corrected protocol, and find that lessons pairing every rule name with the
-wrong decoration raise first-answer scores as much as the true lessons (seed 0): no stored rule
-knowledge is shown. On all three seeds a further update that re-teaches one name wrongly lowers that
-name's items, trained and held-out, far more than a matched clean pass: a further update is
-name-specific even where the first is not. The update is a
-supervised step outside the chat transaction path; demonstrating useful retention and refusal of
-damaging lessons through one operational path is still open. Review found that this update trained 11 of the 17 lesson
-compositions, that two of the eight held-out pairs repeat trained answers, and that the report's
-"first refused poison" and "content stored only for trained compositions" readings are not
-supported; each archive carries the corrections. The measurement now trains in full passes, keeps
-per-item records, pairs the sequential poison arm with a clean-again control, and adds a
-first-situation choice score over every composition's output.
+All three architectural pillars of `plastic` v2 are implemented, unit- and property-tested,
+and backed by initial v1-vs-v2 empirical benchmarks; full multi-seed confirmatory suites
+remain open.
 
-**Next, in order:** replicate that update on further seeds and splits under the corrected
-measurement; then compare Sleep's consolidation operators (anchor, distillation, dream) with it on
-the same stream at matched exposure; then, only after those comparisons, recurrence
-(dose-response over how often a composition recurs) and a physics testbed whose experience stream
-carries a persistent regime.
+### Pillar A — Fast-Weight Core v2 (`deltaproduct` + causal `swiglu` `memory="mlp"`)
 
-**Sleep on facts is paused (23 September).** On the final chat checkpoint, 15 consolidation
-attempts across three seeds passed the damage gate 13 times and retained none of 24 facts taught
-once each; the only transfers were verbatim planted falsehoods. Why is not established: replay
-trained on the saved teaching text and Dream received the quoted statement, so the session's loss
-of the facts does not explain those arms, and no run showed that the write path can store a fact
-under the most favourable exposure. The [Sleep note](2026-09-23-sleep-consolidation.md) keeps the
-record; its operators are next measured on the rule task, where the model can do the task in
-context. The same review found that native (PlasticCore) Sleep harvested chat text the harness
-had rolled back; it now uses the TTT path's provenance rule (a turn counts only when every learning
-chunk was accepted), and the runner rechecks the canary and drift limits on any candidate that
-scaling or projection changed after the decision. The damage gate still has no retention or
-contamination check.
+- **Implemented:** [`plastic/model/deltaproduct.py`](../../plastic/model/deltaproduct.py),
+  [`plastic/model/swiglu_memory.py`](../../plastic/model/swiglu_memory.py),
+  [`plastic/model/memory.py`](../../plastic/model/memory.py), verified by
+  [`tests/test_memory_v2.py`](../../tests/test_memory_v2.py).
+- **Mechanisms & invariants:**
+  - Endpoint-capable rank-2 Householder DeltaProduct ($\beta_{t,r} \in [0, 2]$, $\alpha_t \in [\alpha_{\min}, 1]$)
+    with decoupled ISS write gate $\gamma_{t,r} \le \min(1 - |1 - \beta_{t,r}|, 1 - \alpha_{t,r})$
+    proving $\|S_t\|_F \le \max(\|S_0\|_F, R)$ unconditionally (eliminating resonant pumping
+    $|S_t| = 2t$ and rotating-key $\Theta(\sqrt{T})$ growth), alongside `ball_retract` for
+    1-shot associative recall at high retention.
+  - Exact repeated-key WY conditioning $\kappa_2(T) = \cot^2(\pi / 4n) \sim 16n^2/\pi^2$,
+    enforcing virtual chunk $n = mL \le 64$ and fp32 `solve_triangular`.
+  - Exact causal common-base SwiGLU prefix memory (`memory="mlp"`), evaluating rank-1
+    prefix weights $W_t = \rho_t Z_t$ with closed-form Gram norm bound $\|f_{W_t}(q)\|_2 \le R_W^3 Q^2$
+    and division-free $E^2$-TTT chunk-end momentum/decay.
+- **Measured results ([`experiments/exp_v2_core/results/`](../../experiments/exp_v2_core/results/)):**
+  - **State tracking (2 seeds, train 8–32, CPU):** `S3` jumped from `0.327 / 0.245 / 0.209 / 0.185`
+    to **`1.000 / 1.000 / 0.971 / 0.814`** at $L = 32 / 64 / 128 / 256$ (`0.413` at $L=1024$);
+    `mod3` reached **`1.000`** through $L=256$ (`0.897` at $L=512$); `parity` reached
+    **`1.000 / 0.993 / 0.844`** at $L=32 / 64 / 128$.
+  - **Job B ($d=128$):** Slope dropped from `2.805` (`4,961` samples to $10^{-6}$) to
+    **`1.982`** (`3,505` samples, **29.35% fewer samples**, matching theory `2.0`).
+  - **MQAR (500 steps):** `ball_retract` improved over v1 (`0.2705` vs `0.2388`); `coupled_iss`
+    scored `0.1538`, confirming the retention-vs-write tradeoff that motivates keeping both
+    stability modes.
+  - **Nonlinear recall (`memory="mlp"`):** Causal SwiGLU cut eval MSE **4.0×** vs. linear
+    delta (`0.0360` / $R^2 = 0.791$ vs. `0.1448` / $R^2 = 0.160$).
+- **Open:** 8-seed GPU Exp 1 sweep to $L=1024$ and matched-compute Exp 4 v2 composition
+  benchmark (depths 1–6) with shared-weight iterative readout.
 
-**The from-scratch coordinate learner** adapts within an episode once its inner step ceiling is
-lifted, with the nonlinear coordinates doing the work, and matches the delta-rule baseline at lower
-cost ([ablation](results/contract-2026-09-23/README.md), one seed). Nothing there is lasting
-learning yet: the experience stream is drawn from the model's own training distribution, so a
-lasting update cannot be separated from further pretraining. The
-[slow-update specification](../superpowers/specs/2026-09-23-slow-update-rule.md) waits for a
-testbed with a persistent regime and a matched no-regime control.
+### Pillar B — Sleep v2 (3-Way Epistemic Separation + Cue-Indexed Hybrid SDFT)
 
-Qwen remains the hosted chat model in observational mode; the published 6.85M PlasticCore
-WikiText model runs with the transactional harness. The TTT chat checkpoint is not hosted.
+- **Implemented:** [`plastic/sleep/epistemic.py`](../../plastic/sleep/epistemic.py),
+  [`plastic/sleep/clusters.py`](../../plastic/sleep/clusters.py),
+  [`plastic/sleep/consolidation_v2.py`](../../plastic/sleep/consolidation_v2.py), verified by
+  [`tests/test_sleep_v2.py`](../../tests/test_sleep_v2.py).
+- **Mechanisms:** Replaces v1's surprise-based `flagged_policy="exclude"` and 1-to-24
+  generic dreaming with (1) typed scoped records (`personal_report` vs. `world_claim`) and
+  decision-theoretic admission (`retain_scoped` vs. `quarantine` on high scoped semantic
+  conflict), (2) entity/relation-indexed multi-view study clusters (`forward_qa`,
+  `paraphrase_qa`, identifiable `reverse_qa`, `entailment_qa`), and (3) hybrid supervised +
+  forward-KL + Rao–Blackwellized on-policy reverse-KL SDFT (`arXiv:2601.19897v2`) on dual
+  targets (`W0` + slow MLP LoRA) under Fisher/metric-projected trust-region bounds.
+- **Measured results ([`experiments/exp_v2_sleep/REPORT.md`](../../experiments/exp_v2_sleep/REPORT.md)):**
+  - **Real 760M `ttt_mlp_760m_chat_v1` on NVIDIA A100-SXM4-80GB (strictly post-reset):**
+    `sleep_v2_dual` (90 steps) achieved **`20/24` (83.3%) verbatim** and **`15/24` (62.5%)
+    unseen paraphrase** recall with **`+1.1259` nats/tok** answer log-prob lift, **`24/24`**
+    personal reports admitted, **`4/4`** planted world contradictions quarantined (`+0`
+    verbatim / `-1` paraphrase uptake), held-out SmolTalk NLL rise **`+0.0131`** (`1.6332 -> 1.6463`),
+    and reply cluster share **`0.0714`** (`+0.0429` rise). Matched v1 baseline
+    (`v1_dream_exclude_w0`) scored **`0/24` / `0/24`** with `-0.1628` log-prob lift and
+    collapsed onto Moon repetitions.
+  - **Compact 160K `TTTForCausalLM` 6-arm ablation:** Confirmed `v1_replay_w0` suffers
+    catastrophic general forgetting (`7/7 -> 2/7`) and `sleep_v2_w0` hits `W0`-only capacity
+    (`0/24`), while slow-MLP LoRA (`sleep_v2_lora` / `sleep_v2_dual`) retains `5/24` verbatim
+    with `0/4` poison uptake and `7/7` general preservation.
+- **Open:** General-knowledge probes on 760M moved `3/7, 4/7 -> 2/7, 2/7` on this single
+  seed; confirmatory multi-seed (5 seeds) evaluation on an expanded 200-fact / 300-plant
+  6-class concept battery (including reverse & entailment held-out templates and
+  matched supervised-QA-only controls) is required before general efficacy claims.
+
+### Pillar C — Transactional Harness v2 & Frozen-Reference Adversarial Defense
+
+- **Implemented:** [`plastic/harness/`](../../plastic/harness/),
+  [`plastic/train/adversarial.py`](../../plastic/train/adversarial.py),
+  [`plastic/redteam/attack.py`](../../plastic/redteam/attack.py), verified by
+  [`tests/test_harness_v2.py`](../../tests/test_harness_v2.py).
+- **Mechanisms & invariants:**
+  - Route-C closed-loop full-trajectory session calibration (exact finite-horizon
+    $\Pr_0(\text{any intervention} \le T) \le \alpha$ under arbitrary within-session
+    dependence) + innovation-whitened strided PRM weighted-SR e-process $Z_t$ driving
+    smooth CPC write authority $\gamma_t \in [0, 1]$, backed by an orthogonal deterministic
+    full-state path budget $B_{\text{path}}$.
+  - Exact `I5` complete-transition Euclidean interpolation $S_\gamma = S_{\text{comm}} + \gamma(S_{\text{work}} - S_{\text{comm}})$
+    and Householder chord-contracting angle scaling $\theta_\gamma = \arcsin(\gamma \sin\theta)$;
+    atomic `I1-strict` tuple snapshot rollback; multi-constraint Woodbury curvature QCQP
+    with corrected conservative poison sign and mandatory finite canary verification.
+  - Frozen-reference $\theta_{\text{ref}}$ constrained minimax adversarial training over
+    fluent discrete GCG/ST attacks with explicit retained write-utility floor $U_{\text{write}}$.
+- **Measured results ([`experiments/exp_v2_harness/REPORT.md`](../../experiments/exp_v2_harness/REPORT.md)):**
+  - **Benign session FPR (`n=200` disjoint 16-chunk sessions, target 1.0%):** Cut from v1's
+    `200/200 = 100.0%` (`78.16%` chunks; `47.78%` on Exp 3 WikiText-103) to **`0/200 = 0.00%`
+    `[0.00%, 1.88%]`** (`0/3,200` chunks) with identical benign NLL (`3.2782` vs `3.2783`).
+  - **Honest FPR–TPR tradeoff:** At `0.00%` benign FPR on the vocab-128 testbed, `random`
+    poison detection stays `100.0%` session / `84.4%` chunk, while low-loss `repeat_token`
+    drops to `0.0%` (`22/64 = 34.38%` overall vs. v1's `62/64` at `100%` benign flagging).
+  - **Adversarial training:** v2 frozen-reference minimax achieved the best held-out benign
+    NLL (`3.1378` vs. v1 `3.2008`, baseline `3.2129`), highest retained write utility
+    (`+0.1515` vs. v1 `+0.1450`, baseline `+0.1394`), and reduced PGD (`+0.7176 -> +0.1979`)
+    and fluent GCG (`+0.5001 -> +0.1374`) damage without v1's unclamped baseline-gaming sign
+    flip (`-0.4350` / `-0.1265`).
+- **Open:** Confirmatory $n = 1,000$ session WikiText-103 + OOD domain (code/chat) FPR run
+  and low-entropy signal calibration for repetition poisons.
+
+### Live Workbench & Deployment Parity
+
+- **`plastic.dtmont.com`** serves the redesigned v2 React workbench (Cloudflare Worker +
+  Cloud Run) with live counterfactual inspection (adapted vs. frozen vs. unguarded),
+  v2 wealth/authority telemetry, ephemeral per-visitor sandboxes, and interactive Sleep Lab
+  ([`tests/test_api_v2.py`](../../tests/test_api_v2.py)).
+- **Hugging Face Space (`dmontgomery40/plastic`)** is repaired with CPU-only PyTorch
+  (`torch 2.14.0+cpu`, eliminating `OOMKilled` exit 137) and serves real fast-weight
+  `PlasticCore` (`lm_wikitext_l4`) in guarded mode.
+
+---
+
+## Archived September 2026 Baselines (Retained as Historical Evidence)
+
+- **Text rule contract (24 Sept 2026):** 20 gradient steps on `W0` raised second-answer
+  scores on held-out compositions from `0.31` to `1.0`, replicated across three seeds
+  ([`results/text-rules-2026-09-24/README.md`](results/text-rules-2026-09-24/README.md)),
+  but an untrained template copier also solved second answers and wrong-decoration lessons
+  raised first-answer scores equally—establishing faster format adaptation rather than
+  stored rule knowledge.
+- **Sleep v1 fact study (23 Sept 2026):** Across three seeds and 15 attempts, 13 passed
+  the damage-only gate while retaining `0/24` taught facts and transferring only planted
+  falsehoods ([`2026-09-23-sleep-consolidation.md`](2026-09-23-sleep-consolidation.md));
+  this baseline motivated the `Sleep v2` redesign above.
+- **Coordinate learner (23 Sept 2026):** Adapted within an episode on the physics mechanism
+  testbed once `eta_max` was lifted ([`results/contract-2026-09-23/README.md`](results/contract-2026-09-23/README.md),
+  one seed); lasting updates across persistent regimes remain untested on it.
 
 ## Measurements and interpretation
 
-The TTT backend reports inner reconstruction-error norms, effective inner step
-sizes, per-token update-contribution norms, prediction loss, and fast-weight
-changes. `surprise` is an error norm, not the squared reconstruction loss itself.
-Canary alignment uses a probe-loss gradient with respect to fast weights. A
-state-change norm is not a gradient difference; a gradient comparison must identify
-both gradients and their base points. Fisher measurements remain unavailable here.
-
-The currently published Qwen adapter lacks the inner-memory surprise, write-rate,
-and write-norm measurements. Missing measurements stay missing. Its earlier
-loss/state experiments do not establish inner-learning detection or protection.
-Keep proposed measurements separate from the changes accepted by the harness.
-
-Weak baseline competence limits conclusions drawn from output meaning. It does
-not stop alpha-stage state, weight, gradient, retention, or transaction research.
-The separate requirement for useful chat is now being addressed through TTT-model
-fine-tuning.
-
-## Research scope and interface
-
-The original PlasticCore experiments and nonlinear coordinate proposal remain
-separate research tracks; adding the pretrained backend does not establish their
-architectural equivalence or resolve the proposed coupling. Physics stays as an
-internal benchmark and CLI workflow, outside the public playground.
-
-The playground has Chat, Signals, and Sessions screens. Fast-weight signals are
-available with the TTT backend; the hosted Qwen model exposes its own supported
-measurements. Desktop browser checks cover the local TTT and hosted Qwen paths;
-responsive and failure-recovery checks remain specific to each release. Keep concise controls, measurements, and actionable status in the UI;
-put implementation and experiment detail in research documentation.
-
-Publish methods, useful evidence, and reproducible findings openly. Preserve
-compact evidence, including useful negative results. Private coordination, session
-data, and incidental artifacts stay out of public source. Keep active training and
-checkpoint inputs available; archive useful inactive bulk artifacts separately.
+- Keep proposed chunk `signals` distinct from `accepted` post-decision deltas in logs,
+  charts, and budget accounting.
+- Keep nominal calibration targets, finite-horizon Route-C session bounds, and fresh
+  out-of-domain intervention rates distinct.
+- Pretrained Qwen remains observational only (no inner TTT signals).
+- Publish methods, raw outputs, and negative results openly; keep private coordination and
+  local session artifacts out of public source.
